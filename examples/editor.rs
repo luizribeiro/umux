@@ -3,7 +3,7 @@ use std::io;
 use iocraft::prelude::*;
 use umux::{Host, Layout, Pane, Shared, Workspace, use_shared, use_workspace};
 
-const SHORTCUTS: &str = "Ctrl+P Preview   Ctrl+O Go to Editor   Ctrl+Q Quit";
+const SHORTCUTS: &str = "Ctrl+O Switch pane   Ctrl+P Toggle Preview   Ctrl+Q Quit";
 
 #[derive(Props)]
 struct DraftProps {
@@ -11,7 +11,7 @@ struct DraftProps {
     draft: Shared<String>,
 }
 
-fn use_shortcuts(hooks: &mut Hooks) {
+fn use_shortcuts(hooks: &mut Hooks, focus_target: &'static str) {
     let workspace = use_workspace(hooks);
     let panes = workspace.snapshot();
     hooks.use_terminal_events(move |event| {
@@ -21,14 +21,19 @@ fn use_shortcuts(hooks: &mut Hooks) {
         if key.kind != KeyEventKind::Press || key.modifiers != KeyModifiers::CONTROL {
             return;
         }
+        let snapshot = panes.get();
+        let is_open = |id| snapshot.panes.iter().any(|pane| pane.id == id);
         match key.code {
-            KeyCode::Char('p') if panes.get().panes.iter().any(|pane| pane.id == "preview") => {
+            KeyCode::Char('p') if is_open("preview") => {
                 let _ = workspace.close("preview");
             }
             KeyCode::Char('p') => {
                 let _ = workspace.open("preview");
             }
-            KeyCode::Char('o') => {
+            KeyCode::Char('o') if is_open(focus_target) => {
+                let _ = workspace.focus(focus_target);
+            }
+            KeyCode::Char('o') if focus_target == "editor" => {
                 let _ = workspace
                     .open("editor")
                     .and_then(|()| workspace.focus("editor"));
@@ -40,7 +45,7 @@ fn use_shortcuts(hooks: &mut Hooks) {
 
 #[component]
 fn Editor(mut hooks: Hooks, props: &DraftProps) -> impl Into<AnyElement<'static>> {
-    use_shortcuts(&mut hooks);
+    use_shortcuts(&mut hooks, "preview");
     let size = hooks.use_terminal_size();
     let value = use_shared(&mut hooks, &props.draft);
     let draft = props.draft.clone();
@@ -55,7 +60,7 @@ fn Editor(mut hooks: Hooks, props: &DraftProps) -> impl Into<AnyElement<'static>
 
 #[component]
 fn Preview(mut hooks: Hooks, props: &DraftProps) -> impl Into<AnyElement<'static>> {
-    use_shortcuts(&mut hooks);
+    use_shortcuts(&mut hooks, "editor");
     let size = hooks.use_terminal_size();
     let value = use_shared(&mut hooks, &props.draft);
     let inventory = use_workspace(&hooks).snapshot();

@@ -94,12 +94,12 @@ def smoke(session, editor):
     capture(preview, "Other Rex panes: 1")
     assert blocks(session)[shell] == "foreign-shell"
 
-    rex("block", "focus", "-s", session, preview)
-    press(preview, "ctrl+o")
-    await_value("focus the existing editor", lambda: any(
-        window.get("focused_block_id") == editor
-        for window in result("api", "call", "-s", session, "session.view")["windows"]
-    ))
+    for source, target in ((editor, preview), (preview, editor)):
+        press(source, "ctrl+o")
+        await_value(f"switch focus to {target}", lambda: any(
+            window.get("focused_block_id") == target
+            for window in result("api", "call", "-s", session, "session.view")["windows"]
+        ))
 
     rex("block", "close", "-s", session, editor)
     await_value("close first pane", lambda: editor not in blocks(session))

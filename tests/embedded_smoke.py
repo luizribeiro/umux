@@ -49,7 +49,7 @@ def smoke(binary):
                 frame = await_frame(leader, "Editor · 23×9")
                 assert "Preview ·".encode() not in frame[frame.rfind(b"\x1b[2J") + 4 :]
 
-                os.write(leader, b"\x1b[17~")
+                os.write(leader, b"\x0f")
                 await_frame(leader, "Preview · 23×9", "Hello, umux")
                 os.write(leader, b"\x0f")
                 await_frame(leader, "Editor · 23×9", "Hello, umux")
