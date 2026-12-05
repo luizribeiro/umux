@@ -8,6 +8,8 @@ struct Preview {
     heading: bool,
     strong: usize,
     emphasis: usize,
+    code: bool,
+    lists: Vec<Option<u64>>,
 }
 
 impl Preview {
@@ -32,10 +34,23 @@ impl Preview {
         if self.emphasis > 0 {
             span = span.italic();
         }
-        if inline_code {
+        if inline_code || self.code {
             span = span.color(Color::Yellow);
         }
         self.spans.push(span);
+    }
+
+    fn item(&mut self) {
+        let indent = "  ".repeat(self.lists.len().saturating_sub(1));
+        let marker = match self.lists.last_mut() {
+            Some(Some(number)) => {
+                let marker = format!("{number}.");
+                *number = number.saturating_add(1);
+                marker
+            }
+            _ => String::from("•"),
+        };
+        self.text(&format!("{indent}{marker} "), false);
     }
 }
 
@@ -52,7 +67,26 @@ pub(super) fn spans(markdown: &str) -> Vec<MixedTextContent> {
             Event::End(TagEnd::Strong) => preview.strong -= 1,
             Event::Start(Tag::Emphasis) => preview.emphasis += 1,
             Event::End(TagEnd::Emphasis) => preview.emphasis -= 1,
-            Event::End(TagEnd::Paragraph) => preview.breaks = 2,
+            Event::Start(Tag::CodeBlock(_)) => preview.code = true,
+            Event::End(TagEnd::CodeBlock) => {
+                preview.code = false;
+                preview.breaks = 2;
+            }
+            Event::Start(Tag::List(start)) => {
+                if !preview.lists.is_empty() {
+                    preview.breaks = 1;
+                }
+                preview.lists.push(start);
+            }
+            Event::End(TagEnd::List(_)) => {
+                preview.lists.pop();
+                preview.breaks = if preview.lists.is_empty() { 2 } else { 1 };
+            }
+            Event::Start(Tag::Item) => preview.item(),
+            Event::End(TagEnd::Item) => preview.breaks = 1,
+            Event::End(TagEnd::Paragraph) => {
+                preview.breaks = if preview.lists.is_empty() { 2 } else { 1 };
+            }
             Event::Text(text) | Event::InlineHtml(text) | Event::Html(text) => {
                 preview.text(&text, false);
             }
@@ -91,5 +125,21 @@ mod tests {
                 .iter()
                 .any(|s| s.text == "let x" && s.color == Some(Color::Yellow))
         );
+    }
+
+    #[test]
+    fn renders_numbered_nested_lists_and_preserves_code() {
+        let rendered =
+            spans("4. Outer\n   - Inner\n5. Next\n\n```rust\n# literal\n  indented\n```\n\nAfter");
+        assert_eq!(
+            text(&rendered),
+            "4. Outer\n  • Inner\n5. Next\n\n# literal\n  indented\n\nAfter"
+        );
+        assert!(
+            rendered
+                .iter()
+                .any(|s| s.text.contains("# literal") && s.color == Some(Color::Yellow))
+        );
+        assert!(spans("\n").is_empty());
     }
 }
