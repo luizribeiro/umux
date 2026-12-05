@@ -27,6 +27,59 @@ struct Location {
     block_id: String,
 }
 
+#[derive(Deserialize)]
+struct SessionView {
+    active_window_id: Option<String>,
+    windows: Option<Vec<Window>>,
+}
+
+#[derive(Deserialize)]
+struct Window {
+    window_id: String,
+    focused_block_id: Option<String>,
+    layers: Option<Vec<Layer>>,
+}
+
+#[derive(Deserialize)]
+struct Layer {
+    blocks: Option<Vec<Block>>,
+}
+
+#[derive(Deserialize)]
+struct Block {
+    block_id: String,
+    label: Option<String>,
+}
+
+impl Window {
+    fn blocks(&self) -> impl Iterator<Item = &Block> {
+        self.layers
+            .iter()
+            .flatten()
+            .flat_map(|layer| layer.blocks.iter().flatten())
+    }
+}
+
+impl SessionView {
+    fn windows(&self) -> impl Iterator<Item = &Window> {
+        self.windows.iter().flatten()
+    }
+
+    fn inventory(&self, initial_window: &str) -> Vec<NativePane> {
+        let active_window = self.active_window_id.as_deref().unwrap_or(initial_window);
+        self.windows()
+            .flat_map(|window| {
+                window.blocks().map(move |block| NativePane {
+                    id: block.block_id.clone(),
+                    title: block.label.clone().unwrap_or_default(),
+                    focused: window.window_id == active_window
+                        && window.focused_block_id.as_deref() == Some(block.block_id.as_str()),
+                })
+            })
+            .collect()
+    }
+}
+
 impl Rex {
     pub(crate) async fn discover() -> io::Result<Self> {
         let initial_block = std::env::var("REX_BLOCK")
@@ -57,6 +110,13 @@ impl Rex {
 
     pub(crate) fn initial_block(&self) -> &str {
         &self.initial_block
+    }
+
+    pub(crate) async fn inventory(&self) -> io::Result<Vec<NativePane>> {
+        let mut command = self.command();
+        command.args(["api", "call", "-s", &self.session, "session.view"]);
+        let view: SessionView = decode(&output(command).await?)?;
+        Ok(view.inventory(&self.initial_window))
     }
 
     fn command(&self) -> Command {
@@ -117,5 +177,44 @@ mod tests {
         assert_eq!(rex.initial_window, "window:original");
         assert_eq!(rex.initial_block(), "block:main");
         assert!(Rex::from_whoami(None, "block:stale", identity).is_err());
+    }
+
+    #[test]
+    fn keeps_moved_blocks_visible() {
+        let view: SessionView = decode(
+            br#"{
+          "session_id":"session:workspace",
+          "active_window_id":"window:other",
+          "windows":[
+            {"window_id":"window:original","focused_block_id":"block:main",
+             "layers":[{"blocks":[{"block_id":"block:main","label":"editor"}]}]},
+            {"window_id":"window:other","focused_block_id":"block:preview",
+             "layers":[{"blocks":[{"block_id":"block:shell","label":null}]},
+                       {"blocks":[{"block_id":"block:preview","label":"preview"}]},
+                       {"blocks":null}]}
+          ]
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            view.inventory("window:original"),
+            [
+                NativePane {
+                    id: "block:main".into(),
+                    title: "editor".into(),
+                    focused: false
+                },
+                NativePane {
+                    id: "block:shell".into(),
+                    title: "".into(),
+                    focused: false
+                },
+                NativePane {
+                    id: "block:preview".into(),
+                    title: "preview".into(),
+                    focused: true
+                },
+            ]
+        );
     }
 }
