@@ -1,10 +1,13 @@
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use std::io;
+
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent};
 use iocraft::{Canvas, CanvasTextStyle, Color};
 use tokio::sync::mpsc;
 
 use crate::{
     runtime::{Layout, Message},
     surface::{Size, Surface},
+    terminal::to_iocraft,
 };
 
 #[derive(Clone, Default)]
@@ -148,6 +151,15 @@ impl Scene {
         }
     }
 
+    fn input(&self, index: usize, event: Event) -> io::Result<()> {
+        if let Some((_, surface)) = self.panes.get(index)
+            && let Some(event) = to_iocraft(event)?
+        {
+            let _ = surface.input.send(event);
+        }
+        Ok(())
+    }
+
     fn cycle(&mut self, backwards: bool, messages: &mpsc::UnboundedSender<Message>) {
         let count = self.panes.len();
         if count == 0 {
@@ -183,9 +195,20 @@ fn focus_key(key: KeyEvent) -> Option<bool> {
     }
 }
 
+fn mouse_target(mut event: MouseEvent, areas: &[(usize, Rect)]) -> Option<(usize, MouseEvent)> {
+    let &(index, rect) = areas.iter().find(|(_, rect)| {
+        (rect.x..rect.x + rect.width).contains(&event.column)
+            && (rect.y..rect.y + rect.height).contains(&event.row)
+    })?;
+    event.column -= rect.x;
+    event.row -= rect.y;
+    Some((index, event))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::{MouseButton, MouseEventKind};
 
     #[test]
     fn layouts_use_available_cells_without_overlap() {
@@ -267,6 +290,24 @@ mod tests {
         assert!(scene.cell(4, 0).unwrap().is_empty());
         assert_eq!(scene.cell(5, 0).unwrap().text(), Some("│"));
         assert!(scene.cell(6, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn mouse_routing_uses_local_coordinates_and_ignores_gutters() {
+        let areas = placements(Layout::Sidebar, (100, 20), 3, 0);
+        let mut mouse = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 69,
+            row: 13,
+            modifiers: KeyModifiers::SHIFT,
+        };
+        let (index, local) = mouse_target(mouse, &areas).unwrap();
+        assert_eq!(index, 2);
+        assert_eq!((local.column, local.row), (2, 2));
+        assert_eq!(local.modifiers, KeyModifiers::SHIFT);
+
+        mouse.column = areas[1].1.x - 1;
+        assert!(mouse_target(mouse, &areas).is_none());
     }
 
     #[test]
