@@ -55,6 +55,28 @@ pub enum Host {
     Embedded,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TerminalSize {
+    pub columns: u16,
+    pub rows: u16,
+}
+
+/// The workspace's available grid in terminal cells.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkspaceExtent {
+    Measured(TerminalSize),
+    /// Derived from tiled host geometry and pane grids. Gutters and padding can affect it.
+    Estimated(TerminalSize),
+}
+
+impl WorkspaceExtent {
+    pub fn size(self) -> TerminalSize {
+        match self {
+            Self::Measured(size) | Self::Estimated(size) => size,
+        }
+    }
+}
+
 /// How the runtime routes Ctrl+Q.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum QuitPolicy {
@@ -96,6 +118,7 @@ pub enum WorkspaceEvent {
 pub struct WorkspaceHandle {
     messages: mpsc::UnboundedSender<Message>,
     snapshot: Shared<WorkspaceSnapshot>,
+    extent: Shared<Option<WorkspaceExtent>>,
     events: broadcast::Sender<WorkspaceEvent>,
 }
 
@@ -139,6 +162,13 @@ impl WorkspaceHandle {
 
     pub fn snapshot(&self) -> Shared<WorkspaceSnapshot> {
         self.snapshot.clone()
+    }
+
+    /// Observe the whole workspace, in terminal cells, with `use_shared`.
+    /// A missing value means the host has yet to provide a coherent measurement.
+    /// Rex estimates require one tiled region with compatible pane grids.
+    pub fn extent(&self) -> Shared<Option<WorkspaceExtent>> {
+        self.extent.clone()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<WorkspaceEvent> {
@@ -274,6 +304,7 @@ pub(crate) async fn run_controller(
     let handle = WorkspaceHandle {
         messages: messages.clone(),
         snapshot: Shared::new(WorkspaceSnapshot::default()),
+        extent: Shared::new(None),
         events: broadcast::channel(64).0,
     };
     let (target, host_task, event_task) = if let Some((rex, socket, listener)) = native {
@@ -796,6 +827,7 @@ mod tests {
         let handle = WorkspaceHandle {
             messages: mpsc::unbounded_channel().0,
             snapshot: Shared::new(WorkspaceSnapshot::default()),
+            extent: Shared::new(None),
             events: broadcast::channel(16).0,
         };
         Controller::new(
