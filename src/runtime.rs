@@ -352,6 +352,76 @@ impl Controller {
             message: error.to_string(),
         });
     }
+
+    async fn declare(&mut self, layout: Layout, panes: Vec<DeclaredPane>) -> io::Result<()> {
+        let incoming: HashSet<_> = panes.iter().map(|pane| pane.id.clone()).collect();
+        if incoming.contains("") || incoming.len() != panes.len() {
+            return Err(io::Error::other("pane IDs must be distinct and nonempty"));
+        }
+        if incoming
+            .iter()
+            .any(|id| self.specs.get(id).is_some_and(|spec| spec.dynamic))
+        {
+            return Err(io::Error::other(
+                "a declaration conflicts with a programmatically opened pane",
+            ));
+        }
+        self.layout = layout;
+        self.order = panes
+            .iter()
+            .map(|pane| pane.id.clone())
+            .chain(
+                self.order
+                    .iter()
+                    .filter(|id| self.specs.get(*id).is_some_and(|spec| spec.dynamic))
+                    .cloned(),
+            )
+            .collect();
+        let removed: Vec<_> = self
+            .specs
+            .iter()
+            .filter(|(id, spec)| !spec.dynamic && !incoming.contains(*id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for pane in panes {
+            let spec = self.specs.entry(pane.id.clone()).or_insert_with(|| Spec {
+                dynamic: false,
+                title: String::new(),
+                placement: None,
+                content: Default::default(),
+            });
+            spec.title = if pane.title.is_empty() {
+                pane.id.clone()
+            } else {
+                pane.title
+            };
+            spec.placement = pane.placement;
+            if let Some(children) = pane.children {
+                spec.content.set(children);
+            }
+        }
+        for id in self.order.clone() {
+            if !self.active.contains_key(&id)
+                && !self.suppressed.contains(&id)
+                && let Err(error) = self.open(&id).await
+            {
+                self.suppressed.insert(id);
+                self.error(error);
+            }
+        }
+        for id in removed {
+            if let Err(error) = self.close(&id, false).await {
+                self.error(error);
+                continue;
+            }
+            self.specs.remove(&id);
+            self.suppressed.remove(&id);
+        }
+        if !self.opened_any && self.active.is_empty() && !self.order.is_empty() {
+            let _ = self.handle.quit();
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -376,5 +446,32 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn reconciles_replacement_and_respects_host_closure() -> io::Result<()> {
+        LocalSet::new()
+            .run_until(async {
+                let mut workspace = controller();
+                workspace
+                    .declare(Layout::Horizontal, vec![pane("editor"), pane("preview")])
+                    .await?;
+                let editor = workspace.active["editor"].ticket;
 
+                workspace.close("preview", true).await?;
+                workspace
+                    .declare(Layout::Vertical, vec![pane("editor"), pane("preview")])
+                    .await?;
+                assert!(!workspace.active.contains_key("preview"));
+                assert_eq!(workspace.active["editor"].ticket, editor);
+
+                workspace.open("preview").await?;
+                assert!(workspace.active.contains_key("preview"));
+                workspace
+                    .declare(Layout::Sidebar, vec![pane("help")])
+                    .await?;
+                assert_eq!(workspace.active.keys().collect::<Vec<_>>(), ["help"]);
+                assert_eq!(workspace.focus.as_deref(), Some("help"));
+                Ok(())
+            })
+            .await
+    }
 }
