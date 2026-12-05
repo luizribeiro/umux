@@ -157,3 +157,51 @@ impl Component for Pane {
         });
     }
 }
+
+#[derive(Default)]
+struct Children {
+    current: Vec<AnyElement<'static>>,
+    pending: Option<Vec<AnyElement<'static>>>,
+}
+
+#[derive(Default)]
+pub(crate) struct PaneContent {
+    children: Mutex<Children>,
+    wake: AtomicWaker,
+}
+
+impl PaneContent {
+    pub(crate) fn set(&self, children: Vec<AnyElement<'static>>) {
+        self.children.lock().unwrap().pending = Some(children);
+        self.wake.wake();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::surface::Surface;
+    use std::{io, time::Duration};
+
+    #[derive(Props)]
+    struct CounterProps {
+        #[iocraft(required)]
+        label: String,
+    }
+
+    #[component]
+    fn Counter(mut hooks: Hooks, props: &CounterProps) -> impl Into<AnyElement<'static>> {
+        let mut count = hooks.use_state(|| 0);
+        hooks.use_terminal_events(move |event| {
+            if matches!(event, TerminalEvent::Key(key) if key.code == KeyCode::Char('+')) {
+                count += 1;
+            }
+        });
+        element!(Text(content: format!("{}: {}", props.label, count.get())))
+    }
+
+    fn counter(label: &'static str) -> AnyElement<'static> {
+        element!(Counter(key: "counter", label: label)).into_any()
+    }
+
+}
