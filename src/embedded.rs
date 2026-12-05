@@ -1,15 +1,17 @@
 use std::{io, sync::Arc};
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent};
+use crossterm::event::{
+    Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
+};
 use futures::{StreamExt, stream::SelectAll};
 use iocraft::{Canvas, CanvasTextStyle, Color};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::WatchStream;
 
 use crate::{
     runtime::{Layout, Message},
     surface::{Size, Surface},
-    terminal::to_iocraft,
+    terminal::{Terminal, dimensions, draw, quit_key, to_iocraft},
 };
 
 #[derive(Clone, Default)]
@@ -238,10 +240,91 @@ fn watch_frames(scene: &Scene) -> Frames {
         .collect()
 }
 
+pub(crate) async fn run(
+    mut scenes: watch::Receiver<Scene>,
+    messages: mpsc::UnboundedSender<Message>,
+) -> io::Result<()> {
+    let _terminal = Terminal::enter()?;
+    let mut input = EventStream::new();
+    let mut size = dimensions();
+    let mut scene = scenes.borrow_and_update().clone();
+    let mut frames = watch_frames(&scene);
+    let mut areas = scene.areas(size);
+    let mut previous = None;
+    let mut repaint = true;
+    scene.resize(&areas);
+
+    loop {
+        if repaint {
+            let canvas = scene.paint(&areas, size);
+            if previous.as_ref() != Some(&canvas) {
+                draw(&canvas)?;
+                previous = Some(canvas);
+            }
+        }
+
+        repaint = tokio::select! {
+            changed = scenes.changed() => {
+                if changed.is_err() {
+                    return Ok(());
+                }
+                scene = scenes.borrow_and_update().clone();
+                frames = watch_frames(&scene);
+                areas = scene.areas(size);
+                scene.resize(&areas);
+                true
+            }
+            _ = frames.next(), if !frames.is_empty() => true,
+            event = input.next() => {
+                match event.transpose()? {
+                    None => {
+                        let _ = messages.send(Message::Quit);
+                        return Ok(());
+                    }
+                    Some(Event::Resize(columns, rows)) => {
+                        size = (columns, rows);
+                        areas = scene.areas(size);
+                        scene.resize(&areas);
+                        true
+                    }
+                    Some(event) if quit_key(&event) => {
+                        let _ = messages.send(Message::Quit);
+                        return Ok(());
+                    }
+                    Some(Event::Key(key)) => {
+                        if let Some(backwards) = focus_key(key) {
+                            scene.cycle(backwards, &messages);
+                            areas = scene.areas(size);
+                            scene.resize(&areas);
+                            true
+                        } else {
+                            scene.input(scene.focused(), Event::Key(key))?;
+                            false
+                        }
+                    }
+                    Some(Event::Mouse(mouse)) => {
+                        if let Some((index, mouse)) = mouse_target(mouse, &areas) {
+                            if matches!(mouse.kind, MouseEventKind::Down(_)) {
+                                scene.focus_index(index, &messages);
+                            }
+                            scene.input(index, Event::Mouse(mouse))?;
+                        }
+                        false
+                    }
+                    Some(event) => {
+                        scene.input(scene.focused(), event)?;
+                        false
+                    }
+                }
+            }
+        };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::{MouseButton, MouseEventKind};
+    use crossterm::event::MouseButton;
 
     #[test]
     fn layouts_use_available_cells_without_overlap() {
