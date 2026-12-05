@@ -2,11 +2,14 @@ use std::ffi::OsString;
 use std::io;
 use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
 
 use serde::Deserialize;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::mpsc::UnboundedSender;
 
-use crate::runtime::{Direction, Placement};
+use crate::runtime::{Direction, Message, Placement};
 
 #[derive(Clone)]
 pub(crate) struct Rex {
@@ -219,6 +222,66 @@ fn split_options(direction: Direction, percent: u8) -> io::Result<[String; 2]> {
     Ok([format!("--split={direction}"), format!("--ratio={percent}")])
 }
 
+#[derive(Deserialize)]
+struct Event {
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+impl Event {
+    fn changes_inventory(line: &str) -> bool {
+        serde_json::from_str::<Self>(line).is_ok_and(|event| {
+            matches!(
+                event.kind.as_str(),
+                "session_view_changed"
+                    | "window_created"
+                    | "window_closed"
+                    | "block_created"
+                    | "block_closed"
+            )
+        })
+    }
+}
+
+impl Rex {
+    pub(crate) async fn watch(&self, changed: UnboundedSender<Message>) {
+        loop {
+            self.watch_connection(&changed).await;
+            tokio::select! {
+                () = changed.closed() => return,
+                () = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+        }
+    }
+
+    async fn watch_connection(&self, changed: &UnboundedSender<Message>) {
+        let mut command = self.command();
+        command.args(["events", "-s", &self.session, "--json"]);
+        command.stdout(Stdio::piped()).stderr(Stdio::null());
+        let Ok(mut child) = command.spawn() else {
+            return;
+        };
+        let Some(stdout) = child.stdout.take() else {
+            return;
+        };
+        let mut lines = BufReader::new(stdout).lines();
+        let mut poll = tokio::time::interval(Duration::from_secs(3));
+        loop {
+            let refresh = tokio::select! {
+                () = changed.closed() => return,
+                _ = poll.tick() => true,
+                line = lines.next_line() => match line {
+                    Ok(Some(line)) => Event::changes_inventory(&line),
+                    _ => return,
+                }
+            };
+            if refresh && changed.send(Message::HostChanged).is_err() {
+                return;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,5 +361,19 @@ mod tests {
             split_options(Direction::Above, 30).unwrap(),
             ["--split=above", "--ratio=30"]
         );
+    }
+
+    #[test]
+    fn refreshes_on_structural_changes_and_ignores_terminal_events() {
+        assert!(Event::changes_inventory(
+            r#"{"type":"block_closed","payload":{"block_id":"block:preview"}}"#
+        ));
+        assert!(Event::changes_inventory(
+            r#"{"type":"session_view_changed","payload":{"revision":32}}"#
+        ));
+        assert!(!Event::changes_inventory(
+            r#"{"type":"block_event","name":"terminal.bell"}"#
+        ));
+        assert!(!Event::changes_inventory("partial json"));
     }
 }
