@@ -166,3 +166,61 @@ async fn connect(socket: &Path) -> io::Result<UnixStream> {
         }
     }
 }
+
+#[derive(Serialize, Deserialize)]
+struct Hello {
+    ticket: u64,
+    block: String,
+    dimensions: Size,
+}
+
+pub(crate) struct ClientLink {
+    pub ticket: u64,
+    pub block: String,
+    dimensions: Size,
+    reader: Lines<BufReader<OwnedReadHalf>>,
+    writer: OwnedWriteHalf,
+}
+
+type Reader = Lines<BufReader<OwnedReadHalf>>;
+
+async fn read<T: DeserializeOwned>(reader: &mut Reader) -> io::Result<Option<T>> {
+    reader
+        .next_line()
+        .await?
+        .map(|line| serde_json::from_str(&line).map_err(io::Error::from))
+        .transpose()
+}
+
+async fn write(writer: &mut OwnedWriteHalf, value: impl Serialize) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec(&value)?;
+    bytes.push(b'\n');
+    writer.write_all(&bytes).await
+}
+
+pub(crate) async fn listen(
+    listener: UnixListener,
+    messages: mpsc::UnboundedSender<Message>,
+) -> io::Result<()> {
+    let mut handshakes = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            _ = handshakes.join_next(), if !handshakes.is_empty() => {}
+            result = listener.accept() => {
+                let (stream, _) = result?;
+                let messages = messages.clone();
+                handshakes.spawn_local(async move {
+                    let (reader, writer) = stream.into_split();
+                    let mut reader = BufReader::new(reader).lines();
+                    if let Ok(Ok(Some(Hello { ticket, block, dimensions }))) =
+                        timeout(STARTUP, read(&mut reader)).await
+                    {
+                        let _ = messages.send(Message::Attach(ClientLink {
+                            ticket, block, dimensions, reader, writer,
+                        }));
+                    }
+                });
+            }
+        }
+    }
+}
