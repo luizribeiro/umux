@@ -265,20 +265,43 @@ fn split_options(direction: Direction, percent: u8) -> io::Result<[String; 2]> {
 struct Event {
     #[serde(rename = "type")]
     kind: String,
+    #[serde(default)]
+    payload: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+struct SessionEvent {
+    session_id: String,
+    event: Event,
 }
 
 impl Event {
-    fn changes_inventory(line: &str) -> bool {
-        serde_json::from_str::<Self>(line).is_ok_and(|event| {
-            matches!(
-                event.kind.as_str(),
-                "session_view_changed"
-                    | "window_created"
-                    | "window_closed"
-                    | "block_created"
-                    | "block_closed"
-            )
-        })
+    fn changes_workspace(line: &str, session: &str) -> bool {
+        let Ok(mut event) = serde_json::from_str::<Self>(line) else {
+            return false;
+        };
+        if event.kind == "session_event" {
+            let Ok(payload) = serde_json::from_value::<SessionEvent>(event.payload) else {
+                return false;
+            };
+            if payload.session_id != session {
+                return false;
+            }
+            event = payload.event;
+        }
+        match event.kind.as_str() {
+            "session_view_changed"
+            | "window_created"
+            | "window_closed"
+            | "block_created"
+            | "block_closed"
+            | "block_owner_changed" => true,
+            "block_event" => {
+                event.payload["creator_name"] == "com.superlogical.terminal"
+                    && event.payload["name"] == "size_changed"
+            }
+            _ => false,
+        }
     }
 }
 
@@ -310,7 +333,7 @@ impl Rex {
                 () = changed.closed() => return,
                 _ = poll.tick() => true,
                 line = lines.next_line() => match line {
-                    Ok(Some(line)) => Event::changes_inventory(&line),
+                    Ok(Some(line)) => Event::changes_workspace(&line, &self.session),
                     _ => return,
                 }
             };
@@ -434,16 +457,35 @@ mod tests {
     }
 
     #[test]
-    fn refreshes_on_structural_changes_and_ignores_terminal_events() {
-        assert!(Event::changes_inventory(
-            r#"{"type":"block_closed","payload":{"block_id":"block:preview"}}"#
-        ));
-        assert!(Event::changes_inventory(
-            r#"{"type":"session_view_changed","payload":{"revision":32}}"#
-        ));
-        assert!(!Event::changes_inventory(
-            r#"{"type":"block_event","name":"terminal.bell"}"#
-        ));
-        assert!(!Event::changes_inventory("partial json"));
+    fn refreshes_on_current_session_structure_and_terminal_size() {
+        let event = |session, kind, payload| {
+            format!(
+                r#"{{"type":"session_event","payload":{{"session_id":"{session}","event":{{"type":"{kind}","payload":{payload}}}}}}}"#
+            )
+        };
+        let changed = |line: &str| Event::changes_workspace(line, "session:workspace");
+        let terminal_size = r#"{"creator_name":"com.superlogical.terminal","name":"size_changed"}"#;
+        assert!(changed(&event("session:workspace", "block_closed", "{}")));
+        assert!(changed(&event(
+            "session:workspace",
+            "session_view_changed",
+            r#"{"revision":32}"#
+        )));
+        assert!(changed(&event(
+            "session:workspace",
+            "block_event",
+            terminal_size
+        )));
+        assert!(!changed(&event(
+            "session:other",
+            "block_event",
+            terminal_size
+        )));
+        assert!(!changed(&event(
+            "session:workspace",
+            "block_event",
+            r#"{"creator_name":"com.superlogical.terminal","name":"bell"}"#
+        )));
+        assert!(!changed("partial json"));
     }
 }
