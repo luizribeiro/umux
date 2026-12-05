@@ -17,11 +17,16 @@ use crate::{
     terminal::{Terminal, draw, host_quit, to_iocraft},
 };
 
+mod tree;
+
+pub(crate) use tree::SplitTree;
+
 #[derive(Clone, Default)]
 pub(crate) struct Scene {
     pub layout: Layout,
     pub panes: Vec<(String, Surface)>,
     pub focus: Option<String>,
+    pub tree: Option<SplitTree>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +35,17 @@ struct Rect {
     y: u16,
     width: u16,
     height: u16,
+}
+
+impl Rect {
+    fn full((width, height): Size) -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }
+    }
 }
 
 const MIN_COLUMNS: u16 = 18;
@@ -56,12 +72,7 @@ fn placements(
     count: usize,
     focus: usize,
 ) -> Vec<(usize, Rect)> {
-    let full = Rect {
-        x: 0,
-        y: 0,
-        width,
-        height,
-    };
+    let full = Rect::full((width, height));
     if count == 0 || width == 0 || height == 0 {
         return Vec::new();
     }
@@ -159,7 +170,25 @@ impl Scene {
     }
 
     fn areas(&self, size: Size) -> Vec<(usize, Rect)> {
-        placements(self.layout, size, self.panes.len(), self.focused())
+        let Some(tree) = &self.tree else {
+            return placements(self.layout, size, self.panes.len(), self.focused());
+        };
+        if self.panes.is_empty() || size.0 == 0 || size.1 == 0 {
+            return Vec::new();
+        }
+
+        let full = Rect::full(size);
+        let mut areas = Vec::new();
+        tree.layout(full, |pane, rect| {
+            if let Some(index) = self.panes.iter().position(|(id, _)| id == pane) {
+                areas.push((index, rect));
+            }
+        });
+        if areas.len() == self.panes.len() {
+            areas
+        } else {
+            vec![(self.focused(), full)]
+        }
     }
 
     fn resize(&self, areas: &[(usize, Rect)]) {
@@ -359,6 +388,7 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::{Direction, Placement};
     use crossterm::event::MouseButton;
 
     #[test]
@@ -387,6 +417,26 @@ mod tests {
 
         assert!(placements(Layout::Sidebar, (102, 22), 0, 0).is_empty());
         assert_eq!(placements(Layout::Sidebar, (102, 22), 1, 0)[0].1.width, 102);
+    }
+
+    #[test]
+    fn narrow_layout_uses_entire_terminal_for_focused_pane() {
+        for layout in [Layout::Horizontal, Layout::Vertical, Layout::Sidebar] {
+            let areas = placements(layout, (14, 8), 3, 2);
+            assert_eq!(
+                areas,
+                vec![(
+                    2,
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        width: 14,
+                        height: 8
+                    }
+                )]
+            );
+        }
+        assert!(placements(Layout::Vertical, (14, 0), 1, 0).is_empty());
     }
 
     #[test]
@@ -423,23 +473,33 @@ mod tests {
     }
 
     #[test]
-    fn narrow_layout_uses_entire_terminal_for_focused_pane() {
-        for layout in [Layout::Horizontal, Layout::Vertical, Layout::Sidebar] {
-            let areas = placements(layout, (14, 8), 3, 2);
-            assert_eq!(
-                areas,
-                vec![(
-                    2,
-                    Rect {
-                        x: 0,
-                        y: 0,
-                        width: 14,
-                        height: 8
-                    }
-                )]
-            );
-        }
-        assert!(placements(Layout::Vertical, (14, 0), 1, 0).is_empty());
+    fn custom_layout_uses_placed_pane_ids_for_geometry_and_mouse_input() {
+        let ids = ["editor".to_owned(), "preview".to_owned()];
+        let mut tree = SplitTree::preset(Layout::Horizontal, &ids);
+        assert!(tree.place("preview", &Placement::new("editor", Direction::Above, 60)));
+        let scene = Scene {
+            tree: Some(tree),
+            panes: ids.into_iter().map(|id| (id, Surface::new().0)).collect(),
+            focus: Some("preview".to_owned()),
+            ..Scene::default()
+        };
+
+        let areas = scene.areas((80, 21));
+        scene.resize(&areas);
+        assert_eq!(*scene.panes[0].1.size.borrow(), (80, 8));
+        assert_eq!(*scene.panes[1].1.size.borrow(), (80, 12));
+
+        let mouse = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 4,
+            row: 14,
+            modifiers: KeyModifiers::NONE,
+        };
+        let (index, local) = mouse_target(mouse, &areas).unwrap();
+        assert_eq!((index, local.column, local.row), (0, 4, 1));
+
+        assert_eq!(scene.areas((18, 8)), vec![(1, Rect::full((18, 8)))]);
+        assert!(scene.areas((0, 24)).is_empty());
     }
 
     #[test]

@@ -13,7 +13,7 @@ pub use component::{
 };
 pub use connection::{Launch, bootstrap};
 pub use runtime::{
-    Direction, Host, Layout, NativePaneInfo, PaneInfo, Placement, QuitPolicy, TerminalSize,
-    WorkspaceEvent, WorkspaceExt, WorkspaceExtent, WorkspaceHandle, WorkspaceSnapshot, run,
-    run_with_host,
+    Direction, Host, Layout, NativePaneInfo, PaneInfo, Placement, PlacementError, QuitPolicy,
+    TerminalSize, WorkspaceEvent, WorkspaceExt, WorkspaceExtent, WorkspaceHandle,
+    WorkspaceSnapshot, run, run_with_host,
 };

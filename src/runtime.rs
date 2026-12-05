@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use iocraft::Context;
 use iocraft::prelude::*;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::Shared;
@@ -85,6 +85,38 @@ pub enum QuitPolicy {
     Application,
 }
 
+#[derive(Debug)]
+pub enum PlacementError {
+    InvalidPlacement,
+    PaneUnavailable(String),
+    Unsupported(io::Error),
+    Host(io::Error),
+    WorkspaceStopped,
+}
+
+impl std::fmt::Display for PlacementError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidPlacement => {
+                f.write_str("placement requires distinct pane IDs and a percentage from 1 to 99")
+            }
+            Self::PaneUnavailable(id) => write!(f, "workspace pane is closed or unknown: {id}"),
+            Self::Unsupported(error) => write!(f, "host cannot apply this placement: {error}"),
+            Self::Host(error) => write!(f, "host rejected placement: {error}"),
+            Self::WorkspaceStopped => f.write_str("workspace has stopped"),
+        }
+    }
+}
+
+impl std::error::Error for PlacementError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Unsupported(error) | Self::Host(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PaneInfo {
     pub id: String,
@@ -152,6 +184,19 @@ impl WorkspaceHandle {
         self.send(Message::Focus(id.into()))
     }
 
+    /// Move an existing pane relative to another live app pane. The percentage belongs to
+    /// the moved pane. Success means the layout was applied or was already in place.
+    pub async fn place(
+        &self,
+        id: impl Into<String>,
+        placement: Placement,
+    ) -> Result<(), PlacementError> {
+        let (reply, result) = oneshot::channel();
+        self.send(Message::Place(id.into(), placement, reply))
+            .map_err(|_| PlacementError::WorkspaceStopped)?;
+        result.await.map_err(|_| PlacementError::WorkspaceStopped)?
+    }
+
     pub fn focus_native(&self, id: impl Into<String>) -> io::Result<()> {
         self.send(Message::FocusNative(id.into()))
     }
@@ -169,6 +214,12 @@ impl WorkspaceHandle {
     /// Rex estimates require one tiled region with compatible pane grids.
     pub fn extent(&self) -> Shared<Option<WorkspaceExtent>> {
         self.extent.clone()
+    }
+
+    fn set_extent(&self, extent: Option<WorkspaceExtent>) {
+        if extent != self.extent.get() {
+            self.extent.set(extent);
+        }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<WorkspaceEvent> {
@@ -203,10 +254,15 @@ pub(crate) enum Message {
     Close(String),
     Focus(String),
     FocusNative(String),
+    Place(
+        String,
+        Placement,
+        oneshot::Sender<Result<(), PlacementError>>,
+    ),
+    Extent(Option<WorkspaceExtent>),
     Attach(ClientLink),
     Detach(u64),
     HostChanged,
-    Extent(Option<WorkspaceExtent>),
     RootExited(String, u64, io::Result<()>),
     Quit,
 }
@@ -280,6 +336,7 @@ struct Controller {
     handle: WorkspaceHandle,
     scene: watch::Sender<Scene>,
     layout: Layout,
+    embedded_tree: Option<embedded::SplitTree>,
     quit: QuitPolicy,
     order: Vec<String>,
     specs: BTreeMap<String, Spec>,
@@ -321,6 +378,10 @@ pub(crate) async fn run_controller(
     let (_, app_backend) = Surface::new();
     let mut app = Box::pin(root.render_loop().backend(app_backend));
     let mut controller = Controller::new(target, handle, scene, quit);
+    if let Err(error) = controller.observe().await {
+        controller.error(error);
+    }
+    controller.publish();
 
     let result = loop {
         let message = tokio::select! {
@@ -363,6 +424,7 @@ impl Controller {
             handle,
             scene,
             layout: Layout::default(),
+            embedded_tree: None,
             quit,
             order: Vec::new(),
             specs: BTreeMap::new(),
@@ -379,17 +441,26 @@ impl Controller {
     async fn process(&mut self, message: Message) {
         let result = match message {
             Message::Declare(layout, panes) => self.declare(layout, panes).await,
-            Message::Open(id) => self.open(&id).await,
+            Message::Open(id) => match self.observe().await {
+                Ok(()) => self.open(&id).await,
+                Err(error) => Err(error),
+            },
             Message::OpenPane(pane) => self.open_dynamic(pane).await,
             Message::Close(id) => self.close(&id, false).await,
             Message::Focus(id) => self.focus(&id).await,
             Message::FocusNative(id) => self.focus_native(&id).await,
-            Message::Attach(link) => self.attach(link),
-            Message::Detach(ticket) => self.detach(ticket).await,
-            Message::Extent(extent) => {
-                self.handle.extent.set(extent);
+            Message::Place(id, placement, reply) => {
+                let result = self.place(&id, &placement).await;
+                self.publish();
+                let _ = reply.send(result);
                 return;
             }
+            Message::Extent(extent) => {
+                self.handle.set_extent(extent);
+                return;
+            }
+            Message::Attach(link) => self.attach(link),
+            Message::Detach(ticket) => self.detach(ticket).await,
             Message::HostChanged => self.observe().await,
             Message::RootExited(id, ticket, result) => {
                 if self
@@ -432,7 +503,10 @@ impl Controller {
                 "a declaration conflicts with a programmatically opened pane",
             ));
         }
-        self.layout = layout;
+        if self.layout != layout {
+            self.layout = layout;
+            self.embedded_tree = None;
+        }
         self.order = panes
             .iter()
             .map(|pane| pane.id.clone())
@@ -582,6 +656,16 @@ impl Controller {
                 connection: None,
             },
         );
+        if self.target.rex().is_none() {
+            let hint = spec.placement.clone();
+            if hint
+                .as_ref()
+                .is_none_or(|placement| !self.place_embedded(id, placement, true))
+                && let Some(tree) = &mut self.embedded_tree
+            {
+                tree.append(id, self.layout);
+            }
+        }
         self.suppressed.remove(id);
         if self.focus.is_none() {
             self.focus = Some(id.into());
@@ -628,6 +712,70 @@ impl Controller {
         Ok((anchor, Placement::new("", direction, percent)))
     }
 
+    fn place_embedded(&mut self, id: &str, placement: &Placement, opening: bool) -> bool {
+        let mut tree = self.embedded_tree.clone().unwrap_or_else(|| {
+            let mut ids = self.ordered_active_ids();
+            if opening {
+                ids.retain(|pane| pane != id);
+            }
+            embedded::SplitTree::preset(self.layout, &ids)
+        });
+        if !tree.place(id, placement) {
+            return false;
+        }
+        self.embedded_tree = Some(tree);
+        true
+    }
+
+    async fn place(&mut self, id: &str, placement: &Placement) -> Result<(), PlacementError> {
+        if id == placement.anchor || !(1..=99).contains(&placement.percent) {
+            return Err(PlacementError::InvalidPlacement);
+        }
+        let get_pane = |id: &str| {
+            self.active
+                .get(id)
+                .ok_or_else(|| PlacementError::PaneUnavailable(id.into()))
+        };
+        let pane = get_pane(id)?;
+        let anchor = get_pane(&placement.anchor)?;
+        let Some(rex) = self.target.rex() else {
+            return if self.place_embedded(id, placement, false) {
+                Ok(())
+            } else {
+                Err(PlacementError::Unsupported(io::Error::other(
+                    "embedded split is unavailable",
+                )))
+            };
+        };
+        let result = rex
+            .place(
+                pane.native_id.as_deref().expect("Rex pane has a block ID"),
+                anchor
+                    .native_id
+                    .as_deref()
+                    .expect("Rex pane has a block ID"),
+                placement,
+                &self.managed_blocks(),
+            )
+            .await;
+        if let Err(error) = self.observe().await {
+            self.error(error);
+        }
+        match result {
+            Ok(()) => Ok(()),
+            Err(_) if !self.active.contains_key(id) => {
+                Err(PlacementError::PaneUnavailable(id.into()))
+            }
+            Err(_) if !self.active.contains_key(&placement.anchor) => {
+                Err(PlacementError::PaneUnavailable(placement.anchor.clone()))
+            }
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+                Err(PlacementError::Unsupported(error))
+            }
+            Err(error) => Err(PlacementError::Host(error)),
+        }
+    }
+
     async fn close(&mut self, id: &str, by_host: bool) -> io::Result<()> {
         let Some(pane) = self.active.get(id) else {
             return Ok(());
@@ -639,6 +787,9 @@ impl Controller {
             rex.close(block).await?;
         }
         self.active.remove(id);
+        if let Some(tree) = &mut self.embedded_tree {
+            tree.remove(id);
+        }
         if self.specs.get(id).is_some_and(|spec| spec.dynamic) {
             self.specs.remove(id);
             self.order.retain(|entry| entry != id);
@@ -726,9 +877,15 @@ impl Controller {
         let Some(rex) = self.target.rex() else {
             return Ok(());
         };
-        self.inventory = rex
-            .inventory()
-            .await?
+        let (inventory, extent) = match rex.observe(&self.managed_blocks()).await {
+            Ok(observation) => observation,
+            Err(error) => {
+                self.handle.set_extent(None);
+                return Err(error);
+            }
+        };
+        self.handle.set_extent(extent);
+        self.inventory = inventory
             .into_iter()
             .map(|pane| NativePaneInfo {
                 id: pane.id,
@@ -764,14 +921,31 @@ impl Controller {
         Ok(())
     }
 
-    fn publish(&self) {
-        let mut ids = self.order.clone();
+    fn managed_blocks(&self) -> Vec<&str> {
+        self.active
+            .values()
+            .filter_map(|pane| pane.native_id.as_deref())
+            .collect()
+    }
+
+    fn ordered_active_ids(&self) -> Vec<String> {
+        let mut ids: Vec<_> = self
+            .order
+            .iter()
+            .filter(|id| self.active.contains_key(*id))
+            .cloned()
+            .collect();
         ids.extend(
             self.active
                 .keys()
                 .filter(|id| !self.order.contains(*id))
                 .cloned(),
         );
+        ids
+    }
+
+    fn publish(&self) {
+        let ids = self.ordered_active_ids();
         let panes = ids
             .iter()
             .filter_map(|id| {
@@ -789,25 +963,26 @@ impl Controller {
             native_panes: self.inventory.clone(),
         };
         let previous = self.handle.snapshot.get();
+        if self.target.rex().is_none()
+            && (snapshot != previous
+                || self.scene.borrow().layout != self.layout
+                || self.scene.borrow().tree != self.embedded_tree)
+        {
+            self.scene.send_replace(Scene {
+                layout: self.layout,
+                panes: ids
+                    .into_iter()
+                    .map(|id| {
+                        let surface = self.active[&id].surface.clone();
+                        (id, surface)
+                    })
+                    .collect(),
+                focus: self.focus.clone(),
+                tree: self.embedded_tree.clone(),
+            });
+        }
         if snapshot != previous {
-            if self.target.rex().is_none() {
-                self.scene.send_replace(Scene {
-                    layout: self.layout,
-                    panes: ids
-                        .into_iter()
-                        .filter_map(|id| {
-                            let surface = self.active.get(&id)?.surface.clone();
-                            Some((id, surface))
-                        })
-                        .collect(),
-                    focus: self.focus.clone(),
-                });
-            }
             self.handle.snapshot.set(snapshot);
-        } else if self.target.rex().is_none() && self.scene.borrow().layout != self.layout {
-            let mut scene = self.scene.borrow().clone();
-            scene.layout = self.layout;
-            self.scene.send_replace(scene);
         }
     }
 
@@ -874,6 +1049,63 @@ mod tests {
                     .await?;
                 assert_eq!(workspace.active.keys().collect::<Vec<_>>(), ["help"]);
                 assert_eq!(workspace.focus.as_deref(), Some("help"));
+                Ok(())
+            })
+            .await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn placement_acknowledges_scene_changes_and_preserves_live_panes() -> io::Result<()> {
+        LocalSet::new()
+            .run_until(async {
+                let mut workspace = controller();
+                let (send, mut inbox) = mpsc::unbounded_channel();
+                workspace.handle.messages = send;
+                let handle = workspace.handle.clone();
+                let mut scene = workspace.scene.subscribe();
+                workspace
+                    .declare(Layout::Horizontal, vec![pane("editor"), pane("preview")])
+                    .await?;
+                workspace.focus("preview").await?;
+                workspace.publish();
+                let editor = workspace.active["editor"].ticket;
+                let preview = workspace.active["preview"].ticket;
+                let _ = scene.borrow_and_update();
+
+                let placement = Placement::new("editor", Direction::Below, 60);
+                let (result, ()) =
+                    tokio::join!(handle.place("preview", placement.clone()), async {
+                        workspace.process(inbox.recv().await.unwrap()).await
+                    });
+                result.map_err(io::Error::other)?;
+                assert!(scene.has_changed().unwrap());
+                let tree = scene.borrow_and_update().tree.clone().unwrap();
+
+                workspace
+                    .place("preview", &placement)
+                    .await
+                    .map_err(io::Error::other)?;
+                workspace
+                    .declare(Layout::Horizontal, vec![pane("editor"), pane("preview")])
+                    .await?;
+                workspace.publish();
+                assert!(!scene.has_changed().unwrap());
+                assert_eq!(scene.borrow().tree.as_ref(), Some(&tree));
+                assert_eq!(workspace.active["editor"].ticket, editor);
+                assert_eq!(workspace.active["preview"].ticket, preview);
+                assert_eq!(workspace.focus.as_deref(), Some("preview"));
+                assert!(matches!(
+                    workspace
+                        .place("preview", &Placement::new("missing", Direction::Right, 50))
+                        .await,
+                    Err(PlacementError::PaneUnavailable(id)) if id == "missing"
+                ));
+                assert!(matches!(
+                    workspace
+                        .place("preview", &Placement::new("preview", Direction::Right, 50))
+                        .await,
+                    Err(PlacementError::InvalidPlacement)
+                ));
                 Ok(())
             })
             .await

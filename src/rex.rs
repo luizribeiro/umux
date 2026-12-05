@@ -12,6 +12,13 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::runtime::{Direction, Message, Placement};
 
+mod geometry;
+mod layout;
+#[cfg(test)]
+mod native_tests;
+mod placement;
+use layout::Layout;
+
 #[derive(Clone)]
 pub(crate) struct Rex {
     server: Option<OsString>,
@@ -36,6 +43,7 @@ struct Location {
 
 #[derive(Deserialize)]
 struct SessionView {
+    revision: Option<u64>,
     active_window_id: Option<String>,
     windows: Option<Vec<Window>>,
 }
@@ -44,11 +52,15 @@ struct SessionView {
 struct Window {
     window_id: String,
     focused_block_id: Option<String>,
+    zoomed_block_id: Option<String>,
+    tiled_zoomed_block_id: Option<String>,
     layers: Option<Vec<Layer>>,
 }
 
 #[derive(Deserialize)]
 struct Layer {
+    kind: Option<String>,
+    layout: Option<Layout>,
     blocks: Option<Vec<Block>>,
 }
 
@@ -59,6 +71,10 @@ struct Block {
 }
 
 impl Window {
+    fn zoomed(&self) -> bool {
+        self.zoomed_block_id.is_some() || self.tiled_zoomed_block_id.is_some()
+    }
+
     fn blocks(&self) -> impl Iterator<Item = &Block> {
         self.layers
             .iter()
@@ -119,15 +135,14 @@ impl Rex {
         &self.initial_block
     }
 
-    pub(crate) async fn inventory(&self) -> io::Result<Vec<NativePane>> {
+    async fn view(&self) -> io::Result<Option<SessionView>> {
         let mut command = self.command();
         command.args(["api", "call", "-s", &self.session, "session.view"]);
         let json = match output(command).await {
-            Err(error) if missing_target(&error, "session", &self.session) => return Ok(Vec::new()),
+            Err(error) if missing_target(&error, "session", &self.session) => return Ok(None),
             result => result?,
         };
-        let view: SessionView = decode(&json)?;
-        Ok(view.inventory(&self.initial_window))
+        decode(&json).map(Some)
     }
 
     fn command(&self) -> Command {
