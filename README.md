@@ -13,7 +13,7 @@ nix develop
 cargo run --locked --example editor
 ```
 
-Use **Ctrl+P** to toggle Preview, **Ctrl+O** to toggle Editor, and **Ctrl+Q** to quit.
+Use **Ctrl+P** to toggle Preview, **Ctrl+O** to open or focus Editor, and **Ctrl+Q** to quit.
 In the built-in host, **F6** and **Shift+F6** move focus between panes. The demo
 also accepts `--rex` or `--embedded` after Cargo's `--` separator.
 

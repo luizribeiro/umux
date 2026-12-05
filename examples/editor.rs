@@ -3,7 +3,7 @@ use std::io;
 use iocraft::prelude::*;
 use umux::{Host, Layout, Pane, Shared, Workspace, use_shared, use_workspace};
 
-const SHORTCUTS: &str = "Ctrl+P Preview   Ctrl+O Editor   Ctrl+Q Quit";
+const SHORTCUTS: &str = "Ctrl+P Preview   Ctrl+O Go to Editor   Ctrl+Q Quit";
 
 #[derive(Props)]
 struct DraftProps {
@@ -21,15 +21,19 @@ fn use_shortcuts(hooks: &mut Hooks) {
         if key.kind != KeyEventKind::Press || key.modifiers != KeyModifiers::CONTROL {
             return;
         }
-        let id = match key.code {
-            KeyCode::Char('p') => "preview",
-            KeyCode::Char('o') => "editor",
-            _ => return,
-        };
-        if panes.get().panes.iter().any(|pane| pane.id == id) {
-            let _ = workspace.close(id);
-        } else {
-            let _ = workspace.open(id);
+        match key.code {
+            KeyCode::Char('p') if panes.get().panes.iter().any(|pane| pane.id == "preview") => {
+                let _ = workspace.close("preview");
+            }
+            KeyCode::Char('p') => {
+                let _ = workspace.open("preview");
+            }
+            KeyCode::Char('o') => {
+                let _ = workspace
+                    .open("editor")
+                    .and_then(|()| workspace.focus("editor"));
+            }
+            _ => {}
         }
     });
 }
