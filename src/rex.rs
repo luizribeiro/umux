@@ -1,11 +1,13 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
-use std::path::Path;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use serde::Deserialize;
+use serde_json::json;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc::UnboundedSender;
@@ -237,6 +239,65 @@ impl Rex {
         })
     }
 
+    pub(crate) async fn open_floating_terminal(
+        &self,
+        anchor: &str,
+        title: &str,
+        bounds: [f64; 4],
+        invocation: &std::process::Command,
+    ) -> io::Result<String> {
+        let view = self
+            .view()
+            .await?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "workspace session closed"))?;
+        let window = view
+            .windows()
+            .find(|window| window.blocks().any(|block| block.block_id == anchor))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "workspace pane closed"))?;
+        let cwd = std::path::absolute(
+            invocation
+                .get_current_dir()
+                .unwrap_or_else(|| Path::new(".")),
+        )?;
+        let program = resolve_program(invocation.get_program(), &cwd)?;
+        let argv = std::iter::once(program.as_os_str())
+            .chain(invocation.get_args())
+            .map(terminal_text)
+            .collect::<io::Result<Vec<_>>>()?;
+        let request = json!({
+            "window_id": window.window_id,
+            "bounds": bounds,
+            "focus": true,
+            "layout": {"block": {
+                "flavor": "com.superlogical.terminal.shell",
+                "label": title,
+                "options": {
+                    "shell": "none",
+                    "command": argv,
+                    "cwd": terminal_text(cwd.as_os_str())?,
+                    "exit": {"on_completion": false}
+                }
+            }}
+        });
+        let mut command = self.command();
+        command
+            .args(["api", "call", "-s", &self.session, "session.new_layer"])
+            .arg(request.to_string());
+        let result: SplitResult = decode(&output(command).await?)?;
+        result.block_ids.into_iter().next().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Rex floating layer returned no terminal block ID",
+            )
+        })
+    }
+
+    pub(crate) async fn wait_for_terminal(&self, block: &str) -> io::Result<()> {
+        let mut command = self.command();
+        command.args(["wait", "-s", &self.session, "--", block]);
+        output(command).await.map(|_| ())
+    }
+
     pub(crate) async fn close(&self, block: &str) -> io::Result<()> {
         match self.block_action("close", block).await {
             Err(error)
@@ -258,6 +319,38 @@ impl Rex {
         command.args(["block", action, "-s", &self.session, "--", block]);
         output(command).await.map(|_| ())
     }
+}
+
+fn terminal_text(value: &OsStr) -> io::Result<&str> {
+    value.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Rex terminal commands require UTF-8 paths and arguments",
+        )
+    })
+}
+
+fn resolve_program(program: &OsStr, cwd: &Path) -> io::Result<PathBuf> {
+    let path = Path::new(program);
+    if path.file_name() != Some(program) {
+        return Ok(cwd.join(path));
+    }
+    let Some(search_path) = std::env::var_os("PATH") else {
+        return Ok(path.into());
+    };
+    std::env::split_paths(&search_path)
+        .map(|directory| cwd.join(directory).join(path))
+        .find(|candidate| {
+            candidate
+                .metadata()
+                .is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
+        })
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("could not find {} on PATH", path.display()),
+            )
+        })
 }
 
 fn split_options(direction: Direction, percent: u8) -> io::Result<[String; 2]> {

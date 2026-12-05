@@ -54,6 +54,12 @@ or focus declared panes. `open_pane` accepts a new iocraft element for
 programmatic views. For dynamic declarations, give each pane a stable ID and
 use it as the iocraft key.
 
+Use `workspace.run_floating_terminal(title, [left, top, width, height], &command)`
+to run an external program, such as an editor, over the workspace. The bounds
+are fractions of the tab. The terminal gets focus and closes when the command
+exits. Check `workspace.supports_floating_terminal()` before calling it. Apps
+running in the built-in host can hand off the regular terminal to the editor.
+
 Read `use_shared(&mut hooks, &workspace.extent())` from the root component to
 observe the workspace's available terminal cells. iocraft's
 `hooks.use_terminal_size()` reports the viewport of the pane rendering that

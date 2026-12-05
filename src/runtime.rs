@@ -1,11 +1,12 @@
 use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::path::PathBuf;
+use std::process::Command;
 
 use iocraft::Context;
 use iocraft::prelude::*;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::Shared;
 use crate::component::{PaneContent, PaneRoot};
@@ -152,6 +153,7 @@ pub struct WorkspaceHandle {
     snapshot: Shared<WorkspaceSnapshot>,
     extent: Shared<Option<WorkspaceExtent>>,
     events: broadcast::Sender<WorkspaceEvent>,
+    floating_terminal: bool,
 }
 
 impl WorkspaceHandle {
@@ -195,6 +197,51 @@ impl WorkspaceHandle {
         self.send(Message::Place(id.into(), placement, reply))
             .map_err(|_| PlacementError::WorkspaceStopped)?;
         result.await.map_err(|_| PlacementError::WorkspaceStopped)?
+    }
+
+    /// Whether the selected workspace host can run a command in a floating terminal.
+    pub fn supports_floating_terminal(&self) -> bool {
+        self.floating_terminal
+    }
+
+    /// Run a command in a focused floating terminal over the app's window.
+    ///
+    /// Bounds are [left, top, width, height] as fractions of the window. The
+    /// terminal closes when the command exits, the workspace shuts down, or
+    /// the caller stops waiting. Stdio and custom environment are not forwarded.
+    pub async fn run_floating_terminal(
+        &self,
+        title: impl Into<String>,
+        bounds: [f64; 4],
+        command: &Command,
+    ) -> io::Result<()> {
+        if !self.supports_floating_terminal() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "this workspace host does not support floating terminals",
+            ));
+        }
+        if command.get_envs().next().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "floating terminal commands cannot set environment variables",
+            ));
+        }
+        let mut invocation = Command::new(command.get_program());
+        invocation.args(command.get_args());
+        if let Some(cwd) = command.get_current_dir() {
+            invocation.current_dir(cwd);
+        }
+        let (reply, result) = oneshot::channel();
+        self.send(Message::RunFloatingTerminal {
+            title: title.into(),
+            bounds,
+            command: invocation,
+            reply,
+        })?;
+        result
+            .await
+            .map_err(|_| io::Error::other("workspace has stopped"))?
     }
 
     pub fn focus_native(&self, id: impl Into<String>) -> io::Result<()> {
@@ -254,6 +301,12 @@ pub(crate) enum Message {
     Close(String),
     Focus(String),
     FocusNative(String),
+    RunFloatingTerminal {
+        title: String,
+        bounds: [f64; 4],
+        command: Command,
+        reply: oneshot::Sender<io::Result<()>>,
+    },
     Place(
         String,
         Placement,
@@ -347,6 +400,8 @@ struct Controller {
     next_ticket: u64,
     early_first: Option<ClientLink>,
     opened_any: bool,
+    floating_tasks: JoinSet<()>,
+    floating_shutdown: watch::Sender<bool>,
 }
 
 pub(crate) async fn run_controller(
@@ -361,6 +416,7 @@ pub(crate) async fn run_controller(
         snapshot: Shared::new(WorkspaceSnapshot::default()),
         extent: Shared::new(None),
         events: broadcast::channel(64).0,
+        floating_terminal: native.is_some(),
     };
     let (target, host_task, event_task) = if let Some((rex, socket, listener)) = native {
         let host_task = tokio::task::spawn_local(connection::listen(listener, messages.clone()));
@@ -435,6 +491,8 @@ impl Controller {
             next_ticket: 1,
             early_first: None,
             opened_any: false,
+            floating_tasks: JoinSet::new(),
+            floating_shutdown: watch::channel(false).0,
         }
     }
 
@@ -449,6 +507,15 @@ impl Controller {
             Message::Close(id) => self.close(&id, false).await,
             Message::Focus(id) => self.focus(&id).await,
             Message::FocusNative(id) => self.focus_native(&id).await,
+            Message::RunFloatingTerminal {
+                title,
+                bounds,
+                command,
+                reply,
+            } => {
+                self.run_floating_terminal(title, bounds, command, reply);
+                return;
+            }
             Message::Place(id, placement, reply) => {
                 let result = self.place(&id, &placement).await;
                 self.publish();
@@ -986,7 +1053,55 @@ impl Controller {
         }
     }
 
+    fn run_floating_terminal(
+        &mut self,
+        title: String,
+        bounds: [f64; 4],
+        command: Command,
+        mut reply: oneshot::Sender<io::Result<()>>,
+    ) {
+        let anchor = self
+            .focus
+            .as_ref()
+            .and_then(|id| self.active.get(id))
+            .or_else(|| self.order.iter().find_map(|id| self.active.get(id)))
+            .and_then(|pane| pane.native_id.clone());
+        let (Some(rex), Some(anchor)) = (self.target.rex().cloned(), anchor) else {
+            let _ = reply.send(Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "workspace has no live pane for the floating terminal",
+            )));
+            return;
+        };
+        while self.floating_tasks.try_join_next().is_some() {}
+        let mut shutdown = self.floating_shutdown.subscribe();
+        self.floating_tasks.spawn(async move {
+            if reply.is_closed() || *shutdown.borrow() {
+                return;
+            }
+            let block = match rex
+                .open_floating_terminal(&anchor, &title, bounds, &command)
+                .await
+            {
+                Ok(block) => block,
+                Err(error) => {
+                    let _ = reply.send(Err(error));
+                    return;
+                }
+            };
+            let result = tokio::select! {
+                result = rex.wait_for_terminal(&block) => result,
+                _ = reply.closed() => Err(io::Error::other("floating terminal cancelled")),
+                _ = shutdown.changed() => Err(io::Error::other("workspace has stopped")),
+            };
+            let close = rex.close(&block).await;
+            let _ = reply.send(result.and(close));
+        });
+    }
+
     async fn shutdown(&mut self) {
+        self.floating_shutdown.send_replace(true);
+        while self.floating_tasks.join_next().await.is_some() {}
         let ids: Vec<_> = self.active.keys().cloned().collect();
         for id in ids {
             if let Err(error) = self.close(&id, false).await {
@@ -1007,6 +1122,7 @@ mod tests {
             snapshot: Shared::new(WorkspaceSnapshot::default()),
             extent: Shared::new(None),
             events: broadcast::channel(16).0,
+            floating_terminal: false,
         };
         Controller::new(
             Target::Embedded,
