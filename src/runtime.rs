@@ -172,6 +172,23 @@ pub(crate) enum Message {
     Quit,
 }
 
+/// Run an owned iocraft element as the root of an umux workspace.
+///
+/// Call from a synchronous entry point. The workspace drives its own runtime.
+pub trait WorkspaceExt: Into<AnyElement<'static>> {
+    /// Run the workspace on the automatically detected host.
+    fn run_workspace(self) -> io::Result<()> {
+        self.run_workspace_on(Host::Auto)
+    }
+
+    /// Run the workspace on an explicitly selected host.
+    fn run_workspace_on(self, host: Host) -> io::Result<()> {
+        run_with_host(host, || self.into())
+    }
+}
+
+impl<E: Into<AnyElement<'static>>> WorkspaceExt for E {}
+
 pub fn run(app: impl FnOnce() -> AnyElement<'static>) -> io::Result<()> {
     run_with_host(Host::Auto, app)
 }

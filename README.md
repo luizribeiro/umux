@@ -29,17 +29,16 @@ wheel.
 
 ```rust
 use iocraft::prelude::*;
-use umux::{Layout, Pane, Workspace};
+use umux::{Layout, Pane, Workspace, WorkspaceExt};
 
 fn main() -> std::io::Result<()> {
-    umux::run(|| {
-        element! {
-            Workspace(layout: Layout::Sidebar) {
-                Pane(id: "main") { Text(content: "Main") }
-                Pane(id: "details") { Text(content: "Details") }
-            }
-        }.into_any()
-    })
+    element! {
+        Workspace(layout: Layout::Sidebar) {
+            Pane(id: "main") { Text(content: "Main") }
+            Pane(id: "details") { Text(content: "Details") }
+        }
+    }
+    .run_workspace()
 }
 ```
 
@@ -61,8 +60,8 @@ declaration suppressed until it is reopened or removed and added. Shell panes
 created directly in Rex stay independent. The detached controller survives
 closure of the launching block while other app panes are alive.
 
-The app entry point should delegate to `umux::run` when its first argument is
-`--umux-controller` or `--umux-client`. umux uses those arguments to launch
+The app entry point should delegate to the workspace runner when its first
+argument is `--umux-controller` or `--umux-client`. umux uses those arguments to launch
 internal processes from the same executable. An app using a CLI parser should
 allow those internal invocations through to the runtime first.
 

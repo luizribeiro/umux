@@ -4,7 +4,7 @@ mod markdown;
 use std::io;
 
 use iocraft::prelude::*;
-use umux::{Host, Layout, Pane, Shared, Workspace, use_shared, use_workspace};
+use umux::{Host, Layout, Pane, Shared, Workspace, WorkspaceExt, use_shared, use_workspace};
 
 const STARTER_DRAFT: &str = include_str!("editor/starter.md");
 const SHORTCUTS: &str = "Ctrl+O Switch pane   Ctrl+P Toggle Preview   Ctrl+Q Quit";
@@ -99,26 +99,25 @@ fn Preview(mut hooks: Hooks, props: &DraftProps) -> impl Into<AnyElement<'static
 }
 
 #[component]
-fn App(props: &DraftProps) -> impl Into<AnyElement<'static>> {
+fn App(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
+    let draft = hooks.use_const(|| Shared::new(STARTER_DRAFT.to_owned()));
     element! {
         Workspace(layout: Layout::Sidebar) {
             Pane(id: "editor", title: "umux editor") {
-                Editor(draft: props.draft.clone())
+                Editor(draft: draft.clone())
             }
             Pane(id: "preview", title: "umux preview") {
-                Preview(draft: props.draft.clone())
+                Preview(draft: draft)
             }
         }
     }
 }
 
 fn main() -> io::Result<()> {
-    let host = match std::env::args().nth(1).as_deref() {
-        Some("--embedded") => Host::Embedded,
-        Some("--rex") => Host::Rex,
-        _ => Host::Auto,
-    };
-    umux::run_with_host(host, || {
-        element!(App(draft: Shared::new(STARTER_DRAFT.to_owned()))).into_any()
-    })
+    let app = element!(App);
+    match std::env::args().nth(1).as_deref() {
+        Some("--embedded") => app.run_workspace_on(Host::Embedded),
+        Some("--rex") => app.run_workspace_on(Host::Rex),
+        _ => app.run_workspace(),
+    }
 }
