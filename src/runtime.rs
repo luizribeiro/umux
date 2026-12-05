@@ -528,6 +528,70 @@ impl Controller {
         }
         Ok(())
     }
+
+    fn placement(&self, spec: &Spec) -> io::Result<(String, Placement)> {
+        if let Some(placement) = &spec.placement
+            && let Some(anchor) = self
+                .active
+                .get(&placement.anchor)
+                .and_then(|pane| pane.native_id.clone())
+        {
+            return Ok((anchor, placement.clone()));
+        }
+        let anchor = self
+            .order
+            .iter()
+            .find_map(|id| self.active.get(id).and_then(|pane| pane.native_id.clone()))
+            .or_else(|| self.active.values().find_map(|pane| pane.native_id.clone()))
+            .ok_or_else(|| io::Error::other("no live Rex anchor for new pane"))?;
+        let (direction, percent) = match self.layout {
+            Layout::Horizontal => (Direction::Right, 50),
+            Layout::Vertical => (Direction::Below, 50),
+            Layout::Sidebar if self.active.len() == 1 => (Direction::Right, 33),
+            Layout::Sidebar => {
+                let sidebar = self
+                    .order
+                    .iter()
+                    .filter_map(|id| self.active.get(id))
+                    .next_back()
+                    .and_then(|pane| pane.native_id.clone())
+                    .unwrap_or(anchor);
+                return Ok((sidebar, Placement::new("", Direction::Below, 50)));
+            }
+        };
+        Ok((anchor, Placement::new("", direction, percent)))
+    }
+
+    async fn close(&mut self, id: &str, by_host: bool) -> io::Result<()> {
+        let Some(pane) = self.active.get(id) else {
+            return Ok(());
+        };
+        if !by_host
+            && !pane.borrowed
+            && let (Some(rex), Some(block)) = (self.target.rex(), pane.native_id.as_deref())
+        {
+            rex.close(block).await?;
+        }
+        self.active.remove(id);
+        if self.specs.get(id).is_some_and(|spec| spec.dynamic) {
+            self.specs.remove(id);
+            self.order.retain(|entry| entry != id);
+        } else {
+            self.suppressed.insert(id.into());
+        }
+        if self.focus.as_deref() == Some(id) {
+            self.focus = self
+                .order
+                .iter()
+                .find(|id| self.active.contains_key(*id))
+                .cloned();
+        }
+        self.handle.publish(WorkspaceEvent::Closed {
+            id: id.into(),
+            by_host,
+        });
+        Ok(())
+    }
 }
 
 #[cfg(test)]
