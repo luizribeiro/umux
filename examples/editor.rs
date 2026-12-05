@@ -4,7 +4,7 @@ mod markdown;
 use std::io;
 
 use iocraft::prelude::*;
-use umux::{Host, Layout, Pane, Shared, Workspace, WorkspaceExt, use_shared, use_workspace};
+use umux::{Layout, Pane, Shared, Workspace, WorkspaceExt, use_shared, use_workspace};
 
 const STARTER_DRAFT: &str = include_str!("editor/starter.md");
 const SHORTCUTS: &str = "Ctrl+O Switch pane   Ctrl+P Toggle Preview   Ctrl+Q Quit";
@@ -114,10 +114,5 @@ fn App(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
 }
 
 fn main() -> io::Result<()> {
-    let app = element!(App);
-    match std::env::args().nth(1).as_deref() {
-        Some("--embedded") => app.run_workspace_on(Host::Embedded),
-        Some("--rex") => app.run_workspace_on(Host::Rex),
-        _ => app.run_workspace(),
-    }
+    element!(App).run_workspace()
 }
