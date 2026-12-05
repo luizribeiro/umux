@@ -1,6 +1,18 @@
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use iocraft::{Canvas, CanvasTextStyle, Color};
+use tokio::sync::mpsc;
 
-use crate::{runtime::Layout, surface::Size};
+use crate::{
+    runtime::{Layout, Message},
+    surface::{Size, Surface},
+};
+
+#[derive(Clone, Default)]
+pub(crate) struct Scene {
+    pub layout: Layout,
+    pub panes: Vec<(String, Surface)>,
+    pub focus: Option<String>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Rect {
@@ -119,6 +131,58 @@ fn paint_separators(canvas: &mut Canvas, rect: Rect, size: Size) {
     }
 }
 
+impl Scene {
+    fn focused(&self) -> usize {
+        self.panes
+            .iter()
+            .position(|(id, _)| Some(id) == self.focus.as_ref())
+            .unwrap_or(0)
+    }
+
+    fn focus_index(&mut self, index: usize, messages: &mpsc::UnboundedSender<Message>) {
+        if let Some((id, _)) = self.panes.get(index)
+            && self.focus.as_ref() != Some(id)
+        {
+            self.focus = Some(id.clone());
+            let _ = messages.send(Message::Focus(id.clone()));
+        }
+    }
+
+    fn cycle(&mut self, backwards: bool, messages: &mpsc::UnboundedSender<Message>) {
+        let count = self.panes.len();
+        if count == 0 {
+            return;
+        }
+        let focus = self.focused();
+        let index = if backwards {
+            (focus + count - 1) % count
+        } else {
+            (focus + 1) % count
+        };
+        self.focus_index(index, messages);
+    }
+}
+
+fn focus_key(key: KeyEvent) -> Option<bool> {
+    if key.kind != KeyEventKind::Press {
+        return None;
+    }
+    match key.code {
+        KeyCode::F(6)
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            Some(key.modifiers.contains(KeyModifiers::SHIFT))
+        }
+        KeyCode::Tab if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            Some(key.modifiers.contains(KeyModifiers::SHIFT))
+        }
+        KeyCode::BackTab if key.modifiers.contains(KeyModifiers::CONTROL) => Some(true),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,5 +267,31 @@ mod tests {
         assert!(scene.cell(4, 0).unwrap().is_empty());
         assert_eq!(scene.cell(5, 0).unwrap().text(), Some("│"));
         assert!(scene.cell(6, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn focus_wraps_without_stealing_plain_tab() {
+        let mut scene = Scene {
+            panes: ["editor", "preview"]
+                .into_iter()
+                .map(|name| (name.to_owned(), Surface::new().0))
+                .collect(),
+            focus: Some("editor".to_owned()),
+            ..Scene::default()
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        scene.cycle(true, &tx);
+        assert_eq!(scene.focused(), 1);
+        assert!(matches!(rx.try_recv().unwrap(), Message::Focus(id) if id == "preview"));
+        scene.cycle(false, &tx);
+        assert_eq!(scene.focused(), 0);
+        assert_eq!(
+            focus_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+            None
+        );
+        assert_eq!(
+            focus_key(KeyEvent::new(KeyCode::F(6), KeyModifiers::SHIFT)),
+            Some(true)
+        );
     }
 }
