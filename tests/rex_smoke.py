@@ -60,3 +60,63 @@ def press(block, key):
 
 def resize(block, columns, rows):
     rex("block", "call", "-b", block, "resize", json.dumps(dict(columns=columns, rows=rows)))
+
+
+def smoke(session, editor):
+    preview = labeled_pane(session, "umux preview")
+    capture(editor, "Editor")
+    capture(preview, "Preview")
+    rex("send", "-b", editor, " - shared through Rex")
+    capture(preview, "Hello, umux - shared through Rex")
+
+    resize(editor, 61, 17)
+    resize(preview, 49, 19)
+    capture(editor, "Editor · 61×17")
+    capture(preview, "Preview · 49×19")
+    rex("block", "focus", "-s", session, editor)
+
+    press(editor, "f2")
+    await_value("programmatic close", lambda: preview not in blocks(session))
+    press(editor, "f2")
+    preview = labeled_pane(session, "umux preview")
+
+    rex("block", "close", "-s", session, preview)
+    await_value("native close", lambda: preview not in blocks(session))
+    rex("send", "-b", editor, "!")
+    capture(editor, "shared through Rex!")
+    assert "umux preview" not in blocks(session).values()
+    press(editor, "f2")
+    preview = labeled_pane(session, "umux preview")
+    capture(preview, "shared through Rex!")
+
+    shell = result("split", "-s", session, "-b", editor, "--label=foreign-shell",
+                   "--focus=false", "--json")["block_ids"][0]
+    capture(preview, "Other Rex panes: 1")
+    assert blocks(session)[shell] == "foreign-shell"
+
+    rex("block", "close", "-s", session, editor)
+    await_value("close first pane", lambda: editor not in blocks(session))
+    press(preview, "f3")
+    editor = labeled_pane(session, "umux editor")
+    capture(editor, "shared through Rex!")
+    press(preview, "ctrl+q")
+    await_value("shutdown preserves the foreign shell", lambda: blocks(session) == {shell: "foreign-shell"})
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", nargs="?", default="target/debug/examples/editor", type=pathlib.Path)
+    args = parser.parse_args()
+    label = f"umux-smoke-{uuid.uuid4().hex[:8]}"
+    created = result("new", label, "--shell=none", "--keep-open", "--json",
+                     "--", str(args.binary.resolve(strict=True)), "--rex")
+    session = created["session_id"]
+    try:
+        smoke(session, created["initial_windows"][0]["block_ids"][0])
+    finally:
+        rex("kill", session)
+    print("Rex smoke passed")
+
+
+if __name__ == "__main__":
+    main()
