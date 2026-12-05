@@ -73,6 +73,15 @@ def smoke(session, editor):
     resize(preview, 49, 19)
     capture(editor, "Editor · 61×17")
     capture(preview, "Preview · 49×19")
+    paragraph = (
+        "This is a live Markdown notebook. The preview renders the same draft as "
+        "you type, so you can see what a revision looks like right away."
+    )
+    assert paragraph not in capture(preview, "Plan the draft")
+    resize(preview, 140, 22)
+    capture(preview, "Preview · 140×22")
+    capture(preview, paragraph)
+
     rex("block", "focus", "-s", session, editor)
 
     press(editor, "ctrl+p")

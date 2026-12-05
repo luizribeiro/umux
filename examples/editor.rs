@@ -57,7 +57,7 @@ struct PaneBodyProps {
 fn PaneBody(mut hooks: Hooks, props: &mut PaneBodyProps) -> impl Into<AnyElement<'static>> {
     let (width, height) = hooks.use_terminal_size();
     element! {
-        View(height: height, flex_direction: FlexDirection::Column, padding: 1) {
+        View(width: width, height: height, flex_direction: FlexDirection::Column, padding: 1) {
             View(flex_direction: FlexDirection::Column, flex_shrink: 0.0_f32) {
                 Text(content: format!("{} · {width}×{height}", props.label), weight: Weight::Bold)
                 Text(content: SHORTCUTS, color: Color::Cyan)
