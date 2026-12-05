@@ -1,8 +1,10 @@
-use std::io;
+use std::{io, sync::Arc};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent};
+use futures::{StreamExt, stream::SelectAll};
 use iocraft::{Canvas, CanvasTextStyle, Color};
 use tokio::sync::mpsc;
+use tokio_stream::wrappers::WatchStream;
 
 use crate::{
     runtime::{Layout, Message},
@@ -151,6 +153,27 @@ impl Scene {
         }
     }
 
+    fn areas(&self, size: Size) -> Vec<(usize, Rect)> {
+        placements(self.layout, size, self.panes.len(), self.focused())
+    }
+
+    fn resize(&self, areas: &[(usize, Rect)]) {
+        for &(index, rect) in areas {
+            self.panes[index].1.resize((rect.width, rect.height));
+        }
+    }
+
+    fn paint(&self, areas: &[(usize, Rect)], size: Size) -> Canvas {
+        let mut canvas = Canvas::new(usize::from(size.0), usize::from(size.1));
+        for &(index, rect) in areas {
+            if let Some(frame) = self.panes[index].1.frame.borrow().clone() {
+                paint_pane(&mut canvas, &frame, rect);
+            }
+            paint_separators(&mut canvas, rect, size);
+        }
+        canvas
+    }
+
     fn input(&self, index: usize, event: Event) -> io::Result<()> {
         if let Some((_, surface)) = self.panes.get(index)
             && let Some(event) = to_iocraft(event)?
@@ -203,6 +226,16 @@ fn mouse_target(mut event: MouseEvent, areas: &[(usize, Rect)]) -> Option<(usize
     event.column -= rect.x;
     event.row -= rect.y;
     Some((index, event))
+}
+
+type Frames = SelectAll<WatchStream<Option<Arc<Canvas>>>>;
+
+fn watch_frames(scene: &Scene) -> Frames {
+    scene
+        .panes
+        .iter()
+        .map(|(_, pane)| WatchStream::from_changes(pane.frame.clone()))
+        .collect()
 }
 
 #[cfg(test)]
@@ -334,5 +367,42 @@ mod tests {
             focus_key(KeyEvent::new(KeyCode::F(6), KeyModifiers::SHIFT)),
             Some(true)
         );
+    }
+
+    #[tokio::test]
+    async fn scene_composes_latest_frame_at_the_resized_pane_origin() -> io::Result<()> {
+        use iocraft::backend::TerminalBackend;
+
+        let editor = Surface::new().0;
+        let (preview, mut backend) = Surface::new();
+        let scene = Scene {
+            panes: vec![("editor".into(), editor), ("preview".into(), preview)],
+            ..Scene::default()
+        };
+        let size = (57, 9);
+        let areas = scene.areas(size);
+        scene.resize(&areas);
+        assert_eq!(backend.size(), Some((28, 9)));
+
+        let mut frames = watch_frames(&scene);
+        let mut frame = Canvas::new(28, 1);
+        frame.subview_mut(0, 0, 0, 0, 28, 1).set_text(
+            0,
+            0,
+            "Rendered preview",
+            CanvasTextStyle::default(),
+        );
+        backend.write_canvas(None, &frame)?;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), frames.next())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            scene.paint(&areas, size).get_text(29, 0, 28, 1),
+            "Rendered preview"
+        );
+        Ok(())
     }
 }
