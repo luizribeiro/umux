@@ -1,9 +1,12 @@
 use std::ffi::OsString;
 use std::io;
+use std::path::Path;
 use std::process::Stdio;
 
 use serde::Deserialize;
 use tokio::process::Command;
+
+use crate::runtime::{Direction, Placement};
 
 #[derive(Clone)]
 pub(crate) struct Rex {
@@ -151,6 +154,71 @@ fn decode<T: serde::de::DeserializeOwned>(json: &[u8]) -> io::Result<T> {
     serde_json::from_slice(json).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
+#[derive(Deserialize)]
+struct SplitResult {
+    block_ids: Vec<String>,
+}
+
+impl Rex {
+    pub(crate) async fn split(
+        &self,
+        anchor: &str,
+        placement: &Placement,
+        title: &str,
+        executable: &Path,
+        socket: &Path,
+        ticket: u64,
+    ) -> io::Result<String> {
+        let mut command = self.command();
+        command.args(["split", "-s", &self.session, "-b", anchor]);
+        command.args(split_options(placement.direction, placement.percent)?);
+        command.arg(format!("--label={title}"));
+        command.args(["--focus=false", "--shell=none", "--json", "--"]);
+        command
+            .arg(executable)
+            .arg("--umux-client")
+            .arg(socket)
+            .arg(ticket.to_string());
+        let result: SplitResult = decode(&output(command).await?)?;
+        result.block_ids.into_iter().next().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Rex split returned no new block ID",
+            )
+        })
+    }
+
+    pub(crate) async fn close(&self, block: &str) -> io::Result<()> {
+        self.block_action("close", block).await
+    }
+
+    pub(crate) async fn focus(&self, block: &str) -> io::Result<()> {
+        self.block_action("focus", block).await
+    }
+
+    async fn block_action(&self, action: &str, block: &str) -> io::Result<()> {
+        let mut command = self.command();
+        command.args(["block", action, "-s", &self.session, "--", block]);
+        output(command).await.map(|_| ())
+    }
+}
+
+fn split_options(direction: Direction, percent: u8) -> io::Result<[String; 2]> {
+    let direction = match direction {
+        Direction::Left => "left",
+        Direction::Right => "right",
+        Direction::Above => "above",
+        Direction::Below => "below",
+    };
+    if !(1..100).contains(&percent) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Rex split percentage must be between 1 and 99",
+        ));
+    }
+    Ok([format!("--split={direction}"), format!("--ratio={percent}")])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,6 +283,20 @@ mod tests {
                     focused: true
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_split_percentages() {
+        for percent in [0, 100, 255] {
+            assert_eq!(
+                split_options(Direction::Below, percent).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        assert_eq!(
+            split_options(Direction::Above, 30).unwrap(),
+            ["--split=above", "--ratio=30"]
         );
     }
 }
