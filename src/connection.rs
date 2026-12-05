@@ -91,3 +91,78 @@ impl Drop for SocketDirectory {
         let _ = std::fs::remove_dir(&self.0);
     }
 }
+
+async fn launch() -> io::Result<()> {
+    let directory = tempfile::Builder::new()
+        .prefix("umux-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")?;
+    let socket = directory.path().join("socket");
+    let log_path = directory.path().join("controller.log");
+    let mut log = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&log_path)?;
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command
+        .arg(CONTROLLER)
+        .arg(&socket)
+        .args(std::env::args_os().skip(1))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(log.try_clone()?);
+
+    // Rex can kill the pane's foreground process group when its block closes.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = tokio::process::Command::from(command).spawn()?;
+    let stream = tokio::select! {
+        result = child.wait() => {
+            let status = result?;
+            let mut detail = String::new();
+            if log.rewind().is_ok() {
+                let _ = log.read_to_string(&mut detail);
+            }
+            return Err(io::Error::other(format!("umux controller exited with {status}: {}", detail.trim())));
+        }
+        result = timeout(STARTUP, connect(&socket)) => {
+            match result {
+                Ok(Ok(stream)) => stream,
+                failed => {
+                    let _ = child.kill().await;
+                    return Err(failed.err().map_or_else(
+                        || io::Error::other("could not connect to the umux controller"),
+                        |_| io::Error::new(io::ErrorKind::TimedOut, "umux controller did not start"),
+                    ));
+                }
+            }
+        }
+    };
+
+    let _ = directory.keep();
+    client(stream, 0).await
+}
+
+async fn connect(socket: &Path) -> io::Result<UnixStream> {
+    loop {
+        match UnixStream::connect(socket).await {
+            Ok(stream) => return Ok(stream),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                sleep(Duration::from_millis(30)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
