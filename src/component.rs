@@ -77,3 +77,83 @@ pub fn use_workspace(hooks: &Hooks) -> WorkspaceHandle {
         .expect("use_workspace requires an app started by umux::run")
         .clone()
 }
+
+#[derive(Default, Props)]
+pub struct WorkspaceProps {
+    pub layout: Layout,
+    pub children: Vec<AnyElement<'static>>,
+}
+
+/// Declares a workspace and collects its pane children during reconciliation.
+pub struct Workspace;
+
+#[derive(Default)]
+struct Declarations(Mutex<Vec<DeclaredPane>>);
+
+impl Component for Workspace {
+    type Props<'a> = WorkspaceProps;
+
+    fn new(_: &WorkspaceProps) -> Self {
+        Self
+    }
+
+    fn update(&mut self, props: &mut WorkspaceProps, _: Hooks, updater: &mut ComponentUpdater) {
+        let handle = updater
+            .get_context::<WorkspaceHandle>()
+            .expect("Workspace requires umux::run")
+            .clone();
+        let declarations = Arc::new(Declarations::default());
+        updater.update_children(
+            props.children.iter_mut(),
+            Some(Context::from_ref(&declarations)),
+        );
+        let panes = std::mem::take(&mut *declarations.0.lock().unwrap());
+        let _ = handle.send(Message::Declare(props.layout, panes));
+    }
+}
+
+pub struct PaneChildren(Option<Vec<AnyElement<'static>>>);
+
+impl Default for PaneChildren {
+    fn default() -> Self {
+        Self(Some(Vec::new()))
+    }
+}
+
+impl Extend<AnyElement<'static>> for PaneChildren {
+    fn extend<T: IntoIterator<Item = AnyElement<'static>>>(&mut self, children: T) {
+        self.0.get_or_insert_with(Vec::new).extend(children);
+    }
+}
+
+#[derive(Default, Props)]
+pub struct PaneProps {
+    #[iocraft(required)]
+    pub id: String,
+    pub title: String,
+    pub placement: Option<Placement>,
+    pub children: PaneChildren,
+}
+
+/// Declares a named render root. Use the same iocraft key and ID for a dynamic pane.
+pub struct Pane;
+
+impl Component for Pane {
+    type Props<'a> = PaneProps;
+
+    fn new(_: &PaneProps) -> Self {
+        Self
+    }
+
+    fn update(&mut self, props: &mut PaneProps, _: Hooks, updater: &mut ComponentUpdater) {
+        let declarations = updater
+            .get_context::<Arc<Declarations>>()
+            .expect("Pane must be declared inside Workspace");
+        declarations.0.lock().unwrap().push(DeclaredPane {
+            id: props.id.clone(),
+            title: props.title.clone(),
+            placement: props.placement.clone(),
+            children: props.children.0.take(),
+        });
+    }
+}
