@@ -52,7 +52,8 @@ pub(crate) async fn dispatch(
             result
         }
         _ if host == Host::Rex
-            || (host == Host::Auto && std::env::var_os("REX_BLOCK").is_some()) =>
+            || (host == Host::Auto
+                && std::env::var_os("REX_BLOCK").is_some_and(|block| !block.is_empty())) =>
         {
             launch().await
         }

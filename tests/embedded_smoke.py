@@ -33,7 +33,9 @@ def smoke(binary):
     resize(terminal, 96, 20)
     try:
         with subprocess.Popen(
-            [str(binary), "--embedded"], stdin=terminal, stdout=terminal, stderr=terminal
+            [str(binary)],
+            stdin=terminal, stdout=terminal, stderr=terminal,
+            env={**os.environ, "REX_BLOCK": ""},
         ) as app:
             try:
                 await_frame(leader, "Editor ·", "Preview ·", "Hello, umux")

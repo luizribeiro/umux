@@ -134,7 +134,7 @@ def main():
     args = parser.parse_args()
     label = f"umux-smoke-{uuid.uuid4().hex[:8]}"
     created = result("new", label, "--shell=none", "--keep-open", "--json",
-                     "--", str(args.binary.resolve(strict=True)), "--rex")
+                     "--", str(args.binary.resolve(strict=True)))
     session = created["session_id"]
     try:
         smoke(session, created["initial_windows"][0]["block_ids"][0])

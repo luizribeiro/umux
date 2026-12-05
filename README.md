@@ -13,6 +13,8 @@ nix develop
 cargo run --locked --example editor
 ```
 
+The demo uses Rex inside a Rex pane and the embedded host in a plain terminal.
+
 Use **Ctrl+O** to switch focus between panes, **Ctrl+P** to toggle Preview,
 and **Ctrl+Q** to quit. If Rex closes Editor, **Ctrl+O** from Preview reopens it.
 In the built-in host, **F6** and **Shift+F6** move focus between panes. The demo
