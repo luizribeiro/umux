@@ -1,3 +1,6 @@
+#[path = "editor/markdown.rs"]
+mod markdown;
+
 use std::io;
 
 use iocraft::prelude::*;
@@ -67,7 +70,7 @@ fn Preview(mut hooks: Hooks, props: &DraftProps) -> impl Into<AnyElement<'static
         View(flex_direction: FlexDirection::Column, padding: 1) {
             Text(content: format!("Preview · {}×{}", size.0, size.1), weight: Weight::Bold)
             Text(content: SHORTCUTS, color: Color::Cyan)
-            Text(content: value)
+            MixedText(contents: markdown::spans(&value))
         }
     }
 }
