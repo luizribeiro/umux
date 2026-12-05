@@ -45,6 +45,36 @@ impl Drop for Terminal {
     }
 }
 
+pub(crate) fn quit_key(event: &Event) -> bool {
+    matches!(event, Event::Key(key)
+        if key.kind == KeyEventKind::Press &&
+           key.code == KeyCode::Char('q') &&
+           key.modifiers == KeyModifiers::CONTROL)
+}
+
+fn convert<T: DeserializeOwned>(value: impl Serialize) -> io::Result<T> {
+    Ok(serde_json::from_value(serde_json::to_value(value)?)?)
+}
+
+pub(crate) fn to_iocraft(event: Event) -> io::Result<Option<TerminalEvent>> {
+    Ok(Some(match event {
+        Event::Key(event) => {
+            let mut key = KeyEvent::new(convert(event.kind)?, convert(event.code)?);
+            key.modifiers = convert(event.modifiers)?;
+            TerminalEvent::Key(key)
+        }
+        Event::Mouse(event) => {
+            let mut mouse =
+                FullscreenMouseEvent::new(convert(event.kind)?, event.column, event.row);
+            mouse.modifiers = convert(event.modifiers)?;
+            TerminalEvent::FullscreenMouse(mouse)
+        }
+        Event::Paste(text) => TerminalEvent::BracketedPaste(text),
+        Event::Resize(columns, rows) => TerminalEvent::Resize(columns, rows),
+        _ => return Ok(None),
+    }))
+}
+
 pub(crate) fn dimensions() -> (u16, u16) {
     match crossterm::terminal::size() {
         Ok((columns, rows)) if columns != 0 && rows != 0 => (columns, rows),
@@ -76,6 +106,28 @@ pub(crate) fn draw(canvas: &Canvas) -> io::Result<()> {
 mod tests {
     use super::*;
     use crossterm::event::{KeyEvent as CrosstermKey, MouseButton, MouseEvent, MouseEventKind};
+
+    #[test]
+    fn input_preserves_modifiers_paste_and_coordinates() -> io::Result<()> {
+        let event = Event::Key(CrosstermKey::new(KeyCode::Char('Ω'), KeyModifiers::ALT));
+        assert!(matches!(to_iocraft(event)?, Some(TerminalEvent::Key(key))
+            if key.code == iocraft::KeyCode::Char('Ω') &&
+                key.modifiers == iocraft::KeyModifiers::ALT));
+        let event = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 12,
+            row: 5,
+            modifiers: KeyModifiers::SHIFT,
+        });
+        assert!(
+            matches!(to_iocraft(event)?, Some(TerminalEvent::FullscreenMouse(mouse))
+            if mouse.column == 12 && mouse.row == 5)
+        );
+        assert!(matches!(to_iocraft(Event::Paste(String::from("a\nb")))?,
+            Some(TerminalEvent::BracketedPaste(text)) if text == "a\nb"));
+        assert!(to_iocraft(Event::FocusLost)?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn encoding_avoids_scrolling_on_the_final_row() -> io::Result<()> {
