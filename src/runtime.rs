@@ -237,3 +237,60 @@ struct Controller {
     early_first: Option<ClientLink>,
     opened_any: bool,
 }
+
+pub(crate) async fn run_controller(
+    app: AnyElement<'static>,
+    native: Option<(Rex, PathBuf, tokio::net::UnixListener)>,
+) -> io::Result<()> {
+    let (messages, mut inbox) = mpsc::unbounded_channel();
+    let (scene, scene_updates) = watch::channel(Scene::default());
+    let handle = WorkspaceHandle {
+        messages: messages.clone(),
+        snapshot: Shared::new(WorkspaceSnapshot::default()),
+        events: broadcast::channel(64).0,
+    };
+    let (target, host_task, event_task) = if let Some((rex, socket, listener)) = native {
+        let host_task = tokio::task::spawn_local(connection::listen(listener, messages.clone()));
+        let watcher = rex.clone();
+        let event_task = tokio::task::spawn_local(async move { watcher.watch(messages).await });
+        (Target::Rex { rex, socket }, host_task, Some(event_task))
+    } else {
+        let host_task = tokio::task::spawn_local(embedded::run(scene_updates, messages));
+        (Target::Embedded, host_task, None)
+    };
+    let mut host_task = host_task;
+    let mut root = element! {
+        ContextProvider(value: Context::owned(handle.clone())) { #(app) }
+    };
+    let (_, app_backend) = Surface::new();
+    let mut app = Box::pin(root.render_loop().backend(app_backend));
+    let mut controller = Controller::new(target, handle, scene);
+
+    let result = loop {
+        let message = tokio::select! {
+            result = &mut app => break result,
+            result = &mut host_task => break result.unwrap_or_else(|error| Err(io::Error::other(error))),
+            signal = tokio::signal::ctrl_c(), if controller.target.rex().is_some() => {
+                break signal;
+            }
+            message = inbox.recv() => message,
+        };
+        let Some(message) = message else { break Ok(()) };
+        if matches!(message, Message::Quit) {
+            break Ok(());
+        }
+        controller.process(message).await;
+        if controller.opened_any && controller.active.is_empty() {
+            break Ok(());
+        }
+    };
+
+    controller.shutdown().await;
+    if !host_task.is_finished() {
+        host_task.abort();
+    }
+    if let Some(task) = event_task {
+        task.abort();
+    }
+    result
+}
