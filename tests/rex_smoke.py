@@ -30,13 +30,27 @@ def await_value(description, read, matches=bool):
 
 
 def blocks(session):
-    view = result("api", "call", "-s", session, "session.view")
     return {
         block["block_id"]: block["label"]
-        for window in view["windows"]
+        for window in windows(session)
         for layer in window["layers"]
         for block in layer["blocks"]
     }
+
+
+def windows(session):
+    return result("api", "call", "-s", session, "session.view")["windows"]
+
+
+def first_split(session):
+    return windows(session)[0]["layers"][0]["layout"].get("split", {})
+
+
+def wait_direction(session, direction):
+    return await_value(
+        f"{direction} split", lambda: first_split(session),
+        lambda split: split.get("direction") == direction,
+    )
 
 
 def labeled_pane(session, label):
@@ -69,18 +83,46 @@ def smoke(session, editor):
     rex("send", "-b", editor, " - shared through Rex")
     capture(preview, "Hello, umux - shared through Rex")
 
-    resize(editor, 61, 17)
-    resize(preview, 49, 19)
-    capture(editor, "Editor · 61×17")
-    capture(preview, "Preview · 49×19")
-    paragraph = (
-        "This is a live Markdown notebook. The preview renders the same draft as "
-        "you type, so you can see what a revision looks like right away."
-    )
-    assert paragraph not in capture(preview, "Plan the draft")
-    resize(preview, 140, 22)
-    capture(preview, "Preview · 140×22")
-    capture(preview, paragraph)
+    wait_direction(session, "vertical")
+    resize(editor, 144, 18)
+    resize(preview, 144, 18)
+    wait_direction(session, "horizontal")
+    resize(editor, 70, 25)
+    resize(preview, 70, 25)
+    capture(preview, "Preview · 70×25 · Workspace 140×25")
+
+    press(editor, "left")
+    rex("block", "focus", "-s", session, preview)
+    press(preview, "end")
+    capture(preview, "Your next section")
+    resize(editor, 46, 25)
+    resize(preview, 46, 25)
+    wait_direction(session, "vertical")
+    resize(editor, 96, 15)
+    resize(preview, 96, 15)
+    capture(preview, "Preview · 96×15 · Workspace 96×30")
+    resize(editor, 144, 15)
+    resize(preview, 144, 15)
+    split = wait_direction(session, "horizontal")
+    assert split["before"]["block_id"] == editor
+    assert split["after"]["block_id"] == preview
+    assert set(blocks(session)) == {editor, preview}
+    assert windows(session)[0]["focused_block_id"] == preview
+    moved = capture(preview, "Workspace 288×15")
+    assert "Hello, umux" not in moved, moved
+
+    result("api", "call", "-s", session, "session.resize_pane", json.dumps(dict(
+        before_block_id=editor, after_block_id=preview, direction="horizontal", ratio=0.4,
+    )))
+    press(preview, "home")
+    rex("send", "-b", editor, "!")
+    capture(preview, "shared through Re!x")
+    assert abs(first_split(session)["ratio"] - 0.4) < 1e-6
+    press(editor, "right")
+    press(editor, "backspace")
+    press(editor, "backspace")
+    rex("send", "-b", editor, "x")
+    capture(preview, "shared through Rex")
 
     rex("block", "focus", "-s", session, editor)
 
@@ -107,7 +149,7 @@ def smoke(session, editor):
         press(source, "ctrl+o")
         await_value(f"switch focus to {target}", lambda: any(
             window.get("focused_block_id") == target
-            for window in result("api", "call", "-s", session, "session.view")["windows"]
+            for window in windows(session)
         ))
 
     rex("block", "close", "-s", session, editor)
@@ -134,6 +176,9 @@ def smoke(session, editor):
     press(preview, "home")
     capture(preview, "Paragraph 1.")
     press(preview, "ctrl+q")
+    capture(preview, "Press Ctrl+Q again to quit")
+    assert set(blocks(session)) == {editor, preview, shell}
+    press(preview, "ctrl+q")
     await_value("shutdown preserves the foreign shell", lambda: blocks(session) == {shell: "foreign-shell"})
 
 
@@ -143,7 +188,7 @@ def main():
     args = parser.parse_args()
     label = f"umux-smoke-{uuid.uuid4().hex[:8]}"
     created = result("new", label, "--shell=none", "--keep-open", "--json",
-                     "--", str(args.binary.resolve(strict=True)))
+                     "--", str(args.binary.resolve(strict=True)), "--confirm-quit")
     session = created["session_id"]
     try:
         smoke(session, created["initial_windows"][0]["block_ids"][0])
