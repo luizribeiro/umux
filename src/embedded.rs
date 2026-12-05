@@ -50,6 +50,23 @@ fn placements(
                 .map(|(y, height)| Rect { y, height, ..full })
                 .collect()
         }),
+        Layout::Sidebar if width > 2 * MIN_COLUMNS && count > 1 => {
+            let sidebar = (width / 3).clamp(MIN_COLUMNS, width - MIN_COLUMNS - 1);
+            let main = width - sidebar - 1;
+            split(height, count - 1, MIN_ROWS).map(|parts| {
+                std::iter::once(Rect {
+                    width: main,
+                    ..full
+                })
+                .chain(parts.map(|(y, height)| Rect {
+                    x: main + 1,
+                    y,
+                    width: sidebar,
+                    height,
+                }))
+                .collect()
+            })
+        }
         _ => None,
     };
 
@@ -64,16 +81,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn split_axes_fill_the_screen_and_fall_back_to_the_focused_pane() {
-        let horizontal = placements(Layout::Horizontal, (80, 24), 2, 0);
-        assert_eq!(horizontal[0].1.width, 40);
-        assert_eq!(horizontal[1].1.x, 41);
-        assert_eq!(horizontal[1].1.width, 39);
-        let vertical = placements(Layout::Vertical, (80, 24), 2, 0);
-        assert_eq!(vertical[0].1.height, 12);
-        assert_eq!(vertical[1].1.y, 13);
-        assert_eq!(vertical[1].1.height, 11);
-        assert_eq!(placements(Layout::Horizontal, (15, 24), 2, 1)[0].0, 1);
-        assert!(placements(Layout::Horizontal, (80, 24), 0, 0).is_empty());
+    fn layouts_use_available_cells_without_overlap() {
+        let cases = [
+            (
+                Layout::Horizontal,
+                vec![(0, 0, 34, 22), (35, 0, 33, 22), (69, 0, 33, 22)],
+            ),
+            (
+                Layout::Vertical,
+                vec![(0, 0, 102, 7), (0, 8, 102, 7), (0, 16, 102, 6)],
+            ),
+            (
+                Layout::Sidebar,
+                vec![(0, 0, 67, 22), (68, 0, 34, 11), (68, 12, 34, 10)],
+            ),
+        ];
+        for (layout, expected) in cases {
+            let actual = placements(layout, (102, 22), 3, 0)
+                .into_iter()
+                .map(|(_, rect)| (rect.x, rect.y, rect.width, rect.height))
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected);
+        }
+
+        assert!(placements(Layout::Sidebar, (102, 22), 0, 0).is_empty());
+        assert_eq!(placements(Layout::Sidebar, (102, 22), 1, 0)[0].1.width, 102);
+    }
+
+    #[test]
+    fn narrow_layout_uses_entire_terminal_for_focused_pane() {
+        for layout in [Layout::Horizontal, Layout::Vertical, Layout::Sidebar] {
+            let areas = placements(layout, (14, 8), 3, 2);
+            assert_eq!(
+                areas,
+                vec![(
+                    2,
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        width: 14,
+                        height: 8
+                    }
+                )]
+            );
+        }
+        assert!(placements(Layout::Vertical, (14, 0), 1, 0).is_empty());
     }
 }
