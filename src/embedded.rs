@@ -12,9 +12,9 @@ use tokio::{
 use tokio_stream::wrappers::WatchStream;
 
 use crate::{
-    runtime::{Layout, Message, QuitPolicy},
+    runtime::{Layout, Message, QuitPolicy, TerminalSize, WorkspaceExtent},
     surface::{Size, Surface},
-    terminal::{Terminal, dimensions, draw, host_quit, to_iocraft},
+    terminal::{Terminal, draw, host_quit, to_iocraft},
 };
 
 #[derive(Clone, Default)]
@@ -243,6 +243,33 @@ fn watch_frames(scene: &Scene) -> Frames {
         .collect()
 }
 
+#[derive(Default)]
+struct Viewport(Option<Size>);
+
+impl Viewport {
+    fn render_size(&self) -> Size {
+        self.0.unwrap_or((80, 24))
+    }
+
+    fn observe(
+        &mut self,
+        observed: Option<Size>,
+        messages: &mpsc::UnboundedSender<Message>,
+    ) -> bool {
+        let measured = observed.filter(|&(columns, rows)| columns != 0 && rows != 0);
+        if measured == self.0 {
+            return false;
+        }
+
+        let previous = self.render_size();
+        self.0 = measured;
+        let extent = measured
+            .map(|(columns, rows)| WorkspaceExtent::Measured(TerminalSize { columns, rows }));
+        let _ = messages.send(Message::Extent(extent));
+        previous != self.render_size()
+    }
+}
+
 pub(crate) async fn run(
     mut scenes: watch::Receiver<Scene>,
     messages: mpsc::UnboundedSender<Message>,
@@ -252,15 +279,17 @@ pub(crate) async fn run(
     let mut input = EventStream::new();
     let mut size_samples = time::interval(Duration::from_millis(250));
     size_samples.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-    let mut size = dimensions();
+    let mut viewport = Viewport::default();
+    viewport.observe(crossterm::terminal::size().ok(), &messages);
     let mut scene = scenes.borrow_and_update().clone();
     let mut frames = watch_frames(&scene);
-    let mut areas = scene.areas(size);
+    let mut areas = scene.areas(viewport.render_size());
     let mut previous = None;
     let mut repaint = true;
     scene.resize(&areas);
 
     loop {
+        let size = viewport.render_size();
         if repaint {
             let canvas = scene.paint(&areas, size);
             if previous.as_ref() != Some(&canvas) {
@@ -281,29 +310,14 @@ pub(crate) async fn run(
                 true
             }
             _ = frames.next(), if !frames.is_empty() => true,
-            _ = size_samples.tick() => {
-                let measured = dimensions();
-                if measured == size {
-                    false
-                } else {
-                    size = measured;
-                    areas = scene.areas(size);
-                    scene.resize(&areas);
-                    true
-                }
-            }
+            _ = size_samples.tick() => viewport.observe(crossterm::terminal::size().ok(), &messages),
             event = input.next() => {
                 match event.transpose()? {
                     None => {
                         let _ = messages.send(Message::Quit);
                         return Ok(());
                     }
-                    Some(Event::Resize(columns, rows)) => {
-                        size = (columns, rows);
-                        areas = scene.areas(size);
-                        scene.resize(&areas);
-                        true
-                    }
+                    Some(Event::Resize(columns, rows)) => viewport.observe(Some((columns, rows)), &messages),
                     Some(event) if host_quit(quit, &event) => {
                         let _ = messages.send(Message::Quit);
                         return Ok(());
@@ -335,6 +349,10 @@ pub(crate) async fn run(
                 }
             }
         };
+        if size != viewport.render_size() {
+            areas = scene.areas(viewport.render_size());
+            scene.resize(&areas);
+        }
     }
 }
 
@@ -369,6 +387,39 @@ mod tests {
 
         assert!(placements(Layout::Sidebar, (102, 22), 0, 0).is_empty());
         assert_eq!(placements(Layout::Sidebar, (102, 22), 1, 0)[0].1.width, 102);
+    }
+
+    #[test]
+    fn workspace_extent_tracks_availability_separately_from_render_size() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut viewport = Viewport::default();
+
+        assert_eq!(viewport.render_size(), (80, 24));
+        assert!(!viewport.observe(Some((0, 20)), &tx));
+        assert!(rx.try_recv().is_err());
+
+        assert!(!viewport.observe(Some((80, 24)), &tx));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Message::Extent(Some(WorkspaceExtent::Measured(TerminalSize {
+                columns: 80,
+                rows: 24
+            })))
+        ));
+        assert!(!viewport.observe(Some((80, 24)), &tx));
+        assert!(rx.try_recv().is_err());
+
+        assert!(viewport.observe(Some((14, 10)), &tx));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Message::Extent(Some(WorkspaceExtent::Measured(TerminalSize {
+                columns: 14,
+                rows: 10
+            })))
+        ));
+        assert!(viewport.observe(None, &tx));
+        assert!(matches!(rx.try_recv().unwrap(), Message::Extent(None)));
+        assert_eq!(viewport.render_size(), (80, 24));
     }
 
     #[test]

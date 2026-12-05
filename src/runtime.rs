@@ -206,6 +206,7 @@ pub(crate) enum Message {
     Attach(ClientLink),
     Detach(u64),
     HostChanged,
+    Extent(Option<WorkspaceExtent>),
     RootExited(String, u64, io::Result<()>),
     Quit,
 }
@@ -388,6 +389,10 @@ impl Controller {
             Message::FocusNative(id) => self.focus_native(&id).await,
             Message::Attach(link) => self.attach(link),
             Message::Detach(ticket) => self.detach(ticket).await,
+            Message::Extent(extent) => {
+                self.handle.extent.set(extent);
+                return;
+            }
             Message::HostChanged => self.observe().await,
             Message::RootExited(id, ticket, result) => {
                 if self
