@@ -18,6 +18,10 @@ and **Ctrl+Q** to quit. If Rex closes Editor, **Ctrl+O** from Preview reopens it
 In the built-in host, **F6** and **Shift+F6** move focus between panes. The demo
 also accepts `--rex` or `--embedded` after Cargo's `--` separator.
 
+Editor accepts multiline Markdown. Preview renders headings, paragraphs, bold,
+italic, lists, and inline and fenced code while you type. Scroll a longer preview
+with the arrow keys, Page Up, Page Down, or the mouse wheel.
+
 ## Components
 
 ```rust

@@ -106,6 +106,24 @@ def smoke(session, editor):
     press(preview, "ctrl+o")
     editor = labeled_pane(session, "umux editor")
     capture(editor, "shared through Rex!")
+
+    press(editor, "end")
+    press(editor, "enter")
+    press(editor, "enter")
+    rex("send", "-b", editor, "\x1b[200~**Strong** and `code`\n\n- Preview item\x1b[201~")
+    capture(editor, "**Strong**")
+    rendered = capture(preview, "• Preview item")
+    assert "Strong and code" in rendered
+    assert "**Strong**" not in rendered
+
+    paragraphs = "\n\n".join(f"Paragraph {n}." for n in range(1, 21))
+    rex("send", "-b", editor, f"\x1b[200~\n\n{paragraphs}\n\nEnd of draft.\x1b[201~")
+    capture(editor, "End of draft.")
+    assert "End of draft." not in capture(preview, "Paragraph 1.")
+    press(preview, "end")
+    capture(preview, "End of draft.")
+    press(preview, "home")
+    capture(preview, "Paragraph 1.")
     press(preview, "ctrl+q")
     await_value("shutdown preserves the foreign shell", lambda: blocks(session) == {shell: "foreign-shell"})
 

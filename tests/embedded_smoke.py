@@ -55,6 +55,13 @@ def smoke(binary):
                 await_frame(leader, "Editor · 23×9", "Hello, umux")
                 os.write(leader, b"\x1b[17~")
                 await_frame(leader, "Preview · 23×9")
+
+                os.write(leader, b"\x0f")
+                await_frame(leader, "Editor · 23×9")
+                resize(terminal, 96, 20)
+                await_frame(leader, "Editor ·", "Preview ·")
+                os.write(leader, b"\r\r\x1b[200~**Strong** and `code`\n\n- Preview item\x1b[201~")
+                await_frame(leader, "• Preview item")
                 os.write(leader, b"\x11")
                 assert app.wait(timeout=5) == 0
             finally:

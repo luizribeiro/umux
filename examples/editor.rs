@@ -46,17 +46,36 @@ fn use_shortcuts(hooks: &mut Hooks, focus_target: &'static str) {
     });
 }
 
+#[derive(Default, Props)]
+struct PaneBodyProps {
+    label: String,
+    children: Vec<AnyElement<'static>>,
+}
+
+#[component]
+fn PaneBody(mut hooks: Hooks, props: &mut PaneBodyProps) -> impl Into<AnyElement<'static>> {
+    let (width, height) = hooks.use_terminal_size();
+    element! {
+        View(height: height, flex_direction: FlexDirection::Column, padding: 1) {
+            View(flex_direction: FlexDirection::Column, flex_shrink: 0.0_f32) {
+                Text(content: format!("{} · {width}×{height}", props.label), weight: Weight::Bold)
+                Text(content: SHORTCUTS, color: Color::Cyan)
+            }
+            View(flex_grow: 1.0_f32, flex_basis: FlexBasis::Length(0), min_height: 0, overflow: Overflow::Hidden) {
+                #(std::mem::take(&mut props.children))
+            }
+        }
+    }
+}
+
 #[component]
 fn Editor(mut hooks: Hooks, props: &DraftProps) -> impl Into<AnyElement<'static>> {
     use_shortcuts(&mut hooks, "preview");
-    let size = hooks.use_terminal_size();
     let value = use_shared(&mut hooks, &props.draft);
     let draft = props.draft.clone();
     element! {
-        View(flex_direction: FlexDirection::Column, padding: 1) {
-            Text(content: format!("Editor · {}×{}", size.0, size.1), weight: Weight::Bold)
-            Text(content: SHORTCUTS, color: Color::Cyan)
-            TextInput(value: value, has_focus: true, on_change: move |text| draft.set(text))
+        PaneBody(label: "Editor") {
+            TextInput(multiline: true, value: value, has_focus: true, on_change: move |text| draft.set(text))
         }
     }
 }
@@ -64,13 +83,13 @@ fn Editor(mut hooks: Hooks, props: &DraftProps) -> impl Into<AnyElement<'static>
 #[component]
 fn Preview(mut hooks: Hooks, props: &DraftProps) -> impl Into<AnyElement<'static>> {
     use_shortcuts(&mut hooks, "editor");
-    let size = hooks.use_terminal_size();
     let value = use_shared(&mut hooks, &props.draft);
+    let rendered = hooks.use_memo(|| markdown::spans(&value), &value);
     element! {
-        View(flex_direction: FlexDirection::Column, padding: 1) {
-            Text(content: format!("Preview · {}×{}", size.0, size.1), weight: Weight::Bold)
-            Text(content: SHORTCUTS, color: Color::Cyan)
-            MixedText(contents: markdown::spans(&value))
+        PaneBody(label: "Preview") {
+            ScrollView {
+                MixedText(contents: rendered)
+            }
         }
     }
 }
@@ -96,6 +115,6 @@ fn main() -> io::Result<()> {
         _ => Host::Auto,
     };
     umux::run_with_host(host, || {
-        element!(App(draft: Shared::new("Hello, umux".to_owned()))).into_any()
+        element!(App(draft: Shared::new("# Hello, umux".to_owned()))).into_any()
     })
 }
