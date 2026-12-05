@@ -84,3 +84,101 @@ pub enum WorkspaceEvent {
 }
 
 /// Queue workspace actions and subscribe to app and host pane state.
+#[derive(Clone)]
+pub struct WorkspaceHandle {
+    messages: mpsc::UnboundedSender<Message>,
+    snapshot: Shared<WorkspaceSnapshot>,
+    events: broadcast::Sender<WorkspaceEvent>,
+}
+
+impl WorkspaceHandle {
+    /// Reopen a pane which is still declared by the app.
+    pub fn open(&self, id: impl Into<String>) -> io::Result<()> {
+        self.send(Message::Open(id.into()))
+    }
+
+    /// Open a pane owned by this handle, without a corresponding `Pane` declaration.
+    pub fn open_pane(
+        &self,
+        id: impl Into<String>,
+        title: impl Into<String>,
+        view: AnyElement<'static>,
+        placement: Option<Placement>,
+    ) -> io::Result<()> {
+        self.send(Message::OpenPane(DeclaredPane {
+            id: id.into(),
+            title: title.into(),
+            placement,
+            children: Some(vec![view]),
+        }))
+    }
+
+    pub fn close(&self, id: impl Into<String>) -> io::Result<()> {
+        self.send(Message::Close(id.into()))
+    }
+
+    pub fn focus(&self, id: impl Into<String>) -> io::Result<()> {
+        self.send(Message::Focus(id.into()))
+    }
+
+    pub fn focus_native(&self, id: impl Into<String>) -> io::Result<()> {
+        self.send(Message::FocusNative(id.into()))
+    }
+
+    pub fn quit(&self) -> io::Result<()> {
+        self.send(Message::Quit)
+    }
+
+    pub fn snapshot(&self) -> Shared<WorkspaceSnapshot> {
+        self.snapshot.clone()
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<WorkspaceEvent> {
+        self.events.subscribe()
+    }
+
+    pub(crate) fn send(&self, message: Message) -> io::Result<()> {
+        self.messages
+            .send(message)
+            .map_err(|_| io::Error::other("workspace has stopped"))
+    }
+
+    fn publish(&self, event: WorkspaceEvent) {
+        if let WorkspaceEvent::Error { message } = &event {
+            eprintln!("umux: {message}");
+        }
+        let _ = self.events.send(event);
+    }
+}
+
+pub(crate) struct DeclaredPane {
+    pub id: String,
+    pub title: String,
+    pub placement: Option<Placement>,
+    pub children: Option<Vec<AnyElement<'static>>>,
+}
+
+pub(crate) enum Message {
+    Declare(Layout, Vec<DeclaredPane>),
+    Open(String),
+    OpenPane(DeclaredPane),
+    Close(String),
+    Focus(String),
+    FocusNative(String),
+    Attach(ClientLink),
+    Detach(u64),
+    HostChanged,
+    RootExited(String, u64, io::Result<()>),
+    Quit,
+}
+
+pub fn run(app: impl FnOnce() -> AnyElement<'static>) -> io::Result<()> {
+    run_with_host(Host::Auto, app)
+}
+
+pub fn run_with_host(host: Host, app: impl FnOnce() -> AnyElement<'static>) -> io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    LocalSet::new().block_on(&runtime, async { connection::dispatch(host, app).await })
+}
