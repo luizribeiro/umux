@@ -177,6 +177,39 @@ impl PaneContent {
     }
 }
 
+#[derive(Props)]
+pub(crate) struct PaneRootProps {
+    #[iocraft(required)]
+    pub content: Arc<PaneContent>,
+}
+
+pub(crate) struct PaneRoot(Arc<PaneContent>);
+
+impl Component for PaneRoot {
+    type Props<'a> = PaneRootProps;
+
+    fn new(props: &PaneRootProps) -> Self {
+        Self(props.content.clone())
+    }
+
+    fn update(&mut self, _: &mut PaneRootProps, _: Hooks, updater: &mut ComponentUpdater) {
+        let mut children = self.0.children.lock().unwrap();
+        if let Some(next) = children.pending.take() {
+            children.current = next;
+        }
+        updater.update_children(children.current.iter_mut(), None);
+    }
+
+    fn poll_change(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<()> {
+        self.0.wake.register(cx.waker());
+        if self.0.children.lock().unwrap().pending.is_some() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,4 +237,55 @@ mod tests {
         element!(Counter(key: "counter", label: label)).into_any()
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn new_props_preserve_pane_hooks_and_keyed_children() -> io::Result<()> {
+        let content = Arc::new(PaneContent::default());
+        let (surface, backend) = Surface::new();
+        content.set(vec![counter("Before")]);
+        let mut view = element!(PaneRoot(content: content.clone()));
+        let mut root = Box::pin(view.render_loop().backend(backend));
+        let mut frames = surface.frame.clone();
+        let observed = surface.frame.clone();
+        let check = async {
+            frames
+                .wait_for(|frame| {
+                    frame
+                        .as_ref()
+                        .is_some_and(|c| c.to_string().contains("Before: 0"))
+                })
+                .await
+                .unwrap();
+            surface
+                .input
+                .send(TerminalEvent::Key(KeyEvent::new(
+                    KeyEventKind::Press,
+                    KeyCode::Char('+'),
+                )))
+                .unwrap();
+            frames
+                .wait_for(|frame| {
+                    frame
+                        .as_ref()
+                        .is_some_and(|c| c.to_string().contains("Before: 1"))
+                })
+                .await
+                .unwrap();
+            content.set(vec![counter("After")]);
+            frames
+                .wait_for(|frame| {
+                    frame
+                        .as_ref()
+                        .is_some_and(|c| c.to_string().contains("After: 1"))
+                })
+                .await
+                .unwrap();
+        };
+        tokio::select! {
+            result = &mut root => result.and(Err(io::Error::other("pane root exited"))),
+            result = tokio::time::timeout(Duration::from_secs(2), check) => result.map_err(|error| {
+                let canvas = observed.borrow();
+                io::Error::other(format!("{error}: current frame {:?}", canvas.as_ref().map(|canvas| canvas.to_string())))
+            }),
+        }
+    }
 }
