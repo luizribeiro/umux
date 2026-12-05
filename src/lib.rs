@@ -11,6 +11,7 @@ mod terminal;
 pub use component::{
     Pane, PaneChildren, PaneProps, Shared, Workspace, WorkspaceProps, use_shared, use_workspace,
 };
+pub use connection::{Launch, bootstrap};
 pub use runtime::{
     Direction, Host, Layout, NativePaneInfo, PaneInfo, Placement, QuitPolicy, TerminalSize,
     WorkspaceEvent, WorkspaceExt, WorkspaceExtent, WorkspaceHandle, WorkspaceSnapshot, run,

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use iocraft::Context;
 use iocraft::prelude::*;
 use tokio::sync::{broadcast, mpsc, watch};
-use tokio::task::{JoinHandle, LocalSet};
+use tokio::task::JoinHandle;
 
 use crate::Shared;
 use crate::component::{PaneContent, PaneRoot};
@@ -233,10 +233,7 @@ pub fn run(app: impl FnOnce() -> AnyElement<'static>) -> io::Result<()> {
 }
 
 pub fn run_with_host(host: Host, app: impl FnOnce() -> AnyElement<'static>) -> io::Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    LocalSet::new().block_on(&runtime, async { connection::dispatch(host, app).await })
+    connection::run_legacy(host, app)
 }
 
 enum Target {
@@ -827,6 +824,7 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::task::LocalSet;
 
     fn controller() -> Controller {
         let handle = WorkspaceHandle {

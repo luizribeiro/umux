@@ -1,5 +1,5 @@
-use std::ffi::OsString;
-use std::io::{self, Read, Seek};
+use std::ffi::{OsStr, OsString};
+use std::io::{self, IsTerminal, Read, Seek};
 use std::os::unix::{fs::PermissionsExt, process::CommandExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -27,43 +27,137 @@ const CLIENT: &str = "--umux-client";
 const CONTROLLER: &str = "--umux-controller";
 const STARTUP: Duration = Duration::from_secs(10);
 
-pub(crate) async fn dispatch(
-    host: Host,
-    app: impl FnOnce() -> AnyElement<'static>,
-) -> io::Result<()> {
-    let mut args = std::env::args_os().skip(1);
-    match args.next().as_deref().and_then(|arg| arg.to_str()) {
-        Some(CLIENT) => {
-            let socket = argument(args.next(), "socket")?;
-            let ticket = argument(args.next(), "ticket")?
-                .to_string_lossy()
-                .parse()
-                .map_err(|_| io::Error::other("invalid pane ticket"))?;
-            client(UnixStream::connect(socket).await?, ticket).await
+/// Handle a native pane client or return the context for an application entry point.
+///
+/// Call this before parsing command-line arguments. `Ok(None)` means the pane client
+/// finished and the entry point can return successfully.
+pub fn bootstrap() -> io::Result<Option<Launch>> {
+    match invocation(std::env::args_os())? {
+        Invocation::App(launch) => Ok(Some(launch)),
+        Invocation::Client { socket, ticket } => {
+            require_terminal()?;
+            block_on(async { client(UnixStream::connect(socket).await?, ticket).await })?;
+            Ok(None)
         }
-        Some(CONTROLLER) => {
-            let socket = PathBuf::from(argument(args.next(), "socket")?);
-            let directory = socket_directory(&socket)?;
-            let rex = Rex::discover().await?;
-            let listener = UnixListener::bind(&socket)?;
-            let dir = SocketDirectory(directory);
-            let result = run_controller(
-                app(),
-                Some((rex, socket, listener)),
-                QuitPolicy::HostShortcut,
-            )
-            .await;
-            drop(dir);
-            result
-        }
-        _ if host == Host::Rex
-            || (host == Host::Auto
-                && std::env::var_os("REX_BLOCK").is_some_and(|block| !block.is_empty())) =>
-        {
-            launch().await
-        }
-        _ => run_controller(app(), None, QuitPolicy::HostShortcut).await,
     }
+}
+
+/// The original application arguments and the workspace startup context.
+pub struct Launch {
+    args: Vec<OsString>,
+    controller: Option<ControllerLaunch>,
+}
+
+impl Launch {
+    /// The original arguments, starting with `argv[0]` as in [`std::env::args_os`].
+    pub fn args_os(&self) -> impl Iterator<Item = &OsStr> {
+        self.args.iter().map(OsString::as_os_str)
+    }
+
+    /// Run the workspace, constructing the app in its owning process.
+    pub fn run(
+        self,
+        host: Host,
+        quit: QuitPolicy,
+        app: impl FnOnce() -> io::Result<AnyElement<'static>>,
+    ) -> io::Result<()> {
+        if self.controller.is_none() {
+            require_terminal()?;
+        }
+        block_on(async move {
+            if let Some(ControllerLaunch { socket, quit }) = self.controller {
+                let directory = socket_directory(&socket)?;
+                let rex = Rex::discover().await?;
+                let app = app()?;
+                let listener = UnixListener::bind(&socket)?;
+                let _directory = SocketDirectory(directory);
+                run_controller(app, Some((rex, socket, listener)), quit).await
+            } else if host == Host::Rex
+                || (host == Host::Auto
+                    && std::env::var_os("REX_BLOCK").is_some_and(|block| !block.is_empty()))
+            {
+                launch(&self.args, quit).await
+            } else {
+                run_controller(app()?, None, quit).await
+            }
+        })
+    }
+}
+
+struct ControllerLaunch {
+    socket: PathBuf,
+    quit: QuitPolicy,
+}
+
+enum Invocation {
+    App(Launch),
+    Client { socket: PathBuf, ticket: u64 },
+}
+
+fn invocation(args: impl IntoIterator<Item = OsString>) -> io::Result<Invocation> {
+    let mut args = args.into_iter();
+    let executable = args.next();
+    let mut args = args.peekable();
+    let controller = match args.peek() {
+        Some(role) if role == CLIENT => {
+            args.next();
+            let socket = argument(args.next(), "socket")?;
+            let ticket = argument(args.next(), "ticket")?;
+            let ticket = ticket.to_str().and_then(|ticket| ticket.parse().ok());
+            let ticket = ticket.ok_or_else(|| invalid_input("invalid pane ticket"))?;
+            if args.next().is_some() {
+                return Err(invalid_input("unexpected pane client argument"));
+            }
+            return Ok(Invocation::Client {
+                socket: socket.into(),
+                ticket,
+            });
+        }
+        Some(role) if role == CONTROLLER => {
+            args.next();
+            let socket = argument(args.next(), "socket")?;
+            let quit = argument(args.next(), "quit policy")?;
+            let quit = match quit.to_str() {
+                Some("host") => QuitPolicy::HostShortcut,
+                Some("application") => QuitPolicy::Application,
+                _ => return Err(invalid_input("invalid quit policy")),
+            };
+            Some(ControllerLaunch {
+                socket: socket.into(),
+                quit,
+            })
+        }
+        _ => None,
+    };
+    Ok(Invocation::App(Launch {
+        args: executable.into_iter().chain(args).collect(),
+        controller,
+    }))
+}
+
+pub(crate) fn run_legacy(host: Host, app: impl FnOnce() -> AnyElement<'static>) -> io::Result<()> {
+    match bootstrap()? {
+        Some(launch) => launch.run(host, QuitPolicy::HostShortcut, || Ok(app())),
+        None => Ok(()),
+    }
+}
+
+fn block_on(future: impl Future<Output = io::Result<()>>) -> io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    tokio::task::LocalSet::new().block_on(&runtime, future)
+}
+
+fn require_terminal() -> io::Result<()> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(io::Error::other("umux requires a terminal"));
+    }
+    Ok(())
+}
+
+fn invalid_input(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
 fn argument(value: Option<OsString>, name: &str) -> io::Result<OsString> {
@@ -98,7 +192,7 @@ impl Drop for SocketDirectory {
     }
 }
 
-async fn launch() -> io::Result<()> {
+async fn launch(args: &[OsString], quit: QuitPolicy) -> io::Result<()> {
     let directory = tempfile::Builder::new()
         .prefix("umux-")
         .permissions(std::fs::Permissions::from_mode(0o700))
@@ -111,10 +205,17 @@ async fn launch() -> io::Result<()> {
         .create_new(true)
         .open(&log_path)?;
     let mut command = std::process::Command::new(std::env::current_exe()?);
+    if let Some(executable) = args.first() {
+        command.arg0(executable);
+    }
     command
         .arg(CONTROLLER)
         .arg(&socket)
-        .args(std::env::args_os().skip(1))
+        .arg(match quit {
+            QuitPolicy::HostShortcut => "host",
+            QuitPolicy::Application => "application",
+        })
+        .args(args.iter().skip(1))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log.try_clone()?);
@@ -316,6 +417,92 @@ async fn client(stream: UnixStream, ticket: u64) -> io::Result<()> {
                 Some(event) => write(&mut writer, event?).await?,
                 None => return Ok(()),
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    fn application_roles_preserve_original_arguments() -> io::Result<()> {
+        for quit in [None, Some("host"), Some("application")] {
+            let executable = OsString::from("markdown-editor");
+            let app_args = [
+                OsString::from("--config"),
+                OsString::from_vec(b"profile-\xff.toml".to_vec()),
+                OsString::from(CLIENT),
+            ];
+            let mut args = vec![executable.clone()];
+            if let Some(quit) = quit {
+                args.extend([CONTROLLER, "/tmp/umux-test/socket", quit].map(OsString::from));
+            }
+            args.extend(app_args.clone());
+
+            let Invocation::App(launch) = invocation(args)? else {
+                panic!("expected an application invocation");
+            };
+            assert_eq!(
+                launch.args_os().collect::<Vec<_>>(),
+                [&executable, &app_args[0], &app_args[1], &app_args[2]]
+            );
+            match (quit, launch.controller) {
+                (None, None) => {}
+                (
+                    Some("host"),
+                    Some(ControllerLaunch {
+                        socket,
+                        quit: QuitPolicy::HostShortcut,
+                    }),
+                )
+                | (
+                    Some("application"),
+                    Some(ControllerLaunch {
+                        socket,
+                        quit: QuitPolicy::Application,
+                    }),
+                ) => {
+                    assert_eq!(socket, Path::new("/tmp/umux-test/socket"));
+                }
+                _ => panic!("unexpected controller role or quit policy"),
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_client_arguments_are_consumed_before_application_startup() -> io::Result<()> {
+        let args = ["umux", CLIENT, "/tmp/umux-test/socket", "42"].map(OsString::from);
+        let Invocation::Client { socket, ticket } = invocation(args)? else {
+            panic!("expected a pane client invocation");
+        };
+        assert_eq!(socket, Path::new("/tmp/umux-test/socket"));
+        assert_eq!(ticket, 42);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_internal_roles_fail_before_application_startup() {
+        for (args, message) in [
+            (&[CLIENT][..], "missing socket"),
+            (&[CLIENT, "socket"], "missing ticket"),
+            (&[CLIENT, "socket", "no-ticket"], "invalid pane ticket"),
+            (
+                &[CLIENT, "socket", "42", "extra"],
+                "unexpected pane client argument",
+            ),
+            (&[CONTROLLER][..], "missing socket"),
+            (&[CONTROLLER, "socket"], "missing quit policy"),
+            (&[CONTROLLER, "socket", "unknown"], "invalid quit policy"),
+        ] {
+            let args = std::iter::once("umux").chain(args.iter().copied());
+            let Err(error) = invocation(args.map(OsString::from)) else {
+                panic!("expected {message}");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(error.to_string(), message);
         }
     }
 }
