@@ -1,7 +1,8 @@
 use std::ffi::OsString;
+use std::fmt;
 use std::io;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -121,7 +122,11 @@ impl Rex {
     pub(crate) async fn inventory(&self) -> io::Result<Vec<NativePane>> {
         let mut command = self.command();
         command.args(["api", "call", "-s", &self.session, "session.view"]);
-        let view: SessionView = decode(&output(command).await?)?;
+        let json = match output(command).await {
+            Err(error) if missing_target(&error, "session", &self.session) => return Ok(Vec::new()),
+            result => result?,
+        };
+        let view: SessionView = decode(&json)?;
         Ok(view.inventory(&self.initial_window))
     }
 
@@ -145,12 +150,38 @@ async fn output(mut command: Command) -> io::Result<Vec<u8>> {
     if result.status.success() {
         return Ok(result.stdout);
     }
-    let error = String::from_utf8_lossy(&result.stderr);
-    Err(io::Error::other(format!(
-        "Rex command failed ({}): {}",
-        result.status,
-        error.trim()
-    )))
+    Err(io::Error::other(CommandFailure {
+        status: result.status,
+        diagnostic: String::from_utf8_lossy(&result.stderr).trim().into(),
+    }))
+}
+
+#[derive(Debug)]
+struct CommandFailure {
+    status: ExitStatus,
+    diagnostic: String,
+}
+
+impl fmt::Display for CommandFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Rex command failed ({}): {}",
+            self.status, self.diagnostic
+        )
+    }
+}
+
+impl std::error::Error for CommandFailure {}
+
+fn missing_target(error: &io::Error, kind: &str, target: &str) -> bool {
+    error
+        .get_ref()
+        .and_then(|error| error.downcast_ref::<CommandFailure>())
+        .is_some_and(|failure| {
+            failure.status.code() == Some(3)
+                && failure.diagnostic == format!("Error: {kind} target {target:?} not found")
+        })
 }
 
 fn decode<T: serde::de::DeserializeOwned>(json: &[u8]) -> io::Result<T> {
@@ -192,7 +223,15 @@ impl Rex {
     }
 
     pub(crate) async fn close(&self, block: &str) -> io::Result<()> {
-        self.block_action("close", block).await
+        match self.block_action("close", block).await {
+            Err(error)
+                if missing_target(&error, "block", block)
+                    || missing_target(&error, "session", &self.session) =>
+            {
+                Ok(())
+            }
+            result => result,
+        }
     }
 
     pub(crate) async fn focus(&self, block: &str) -> io::Result<()> {
@@ -293,6 +332,37 @@ mod tests {
         let error = output(failed).await.unwrap_err();
         assert!(error.to_string().contains("exit status: 4"));
         assert!(error.to_string().ends_with("block vanished"));
+    }
+
+    #[tokio::test]
+    async fn recognizes_only_the_exact_missing_rex_target() {
+        async fn failure(status: &str, diagnostic: &str) -> io::Error {
+            let mut command = Command::new("sh");
+            command.args([
+                "-c",
+                "printf '%s\\n' \"$1\" >&2; exit \"$2\"",
+                "rex",
+                diagnostic,
+                status,
+            ]);
+            output(command).await.unwrap_err()
+        }
+
+        for (kind, id) in [("session", "session:closed"), ("block", "block:closed")] {
+            let diagnostic = format!("Error: {kind} target {id:?} not found");
+            let missing = failure("3", &diagnostic).await;
+            assert!(missing_target(&missing, kind, id));
+            assert!(!missing_target(&missing, kind, "different"));
+            assert!(!missing_target(&failure("4", &diagnostic).await, kind, id));
+        }
+        let dial = failure("3", "Error: connecting to Rex server: connection refused").await;
+        assert!(!missing_target(&dial, "session", "session:closed"));
+        let missing_executable = io::Error::from(io::ErrorKind::NotFound);
+        assert!(!missing_target(
+            &missing_executable,
+            "block",
+            "block:closed"
+        ));
     }
 
     #[test]
