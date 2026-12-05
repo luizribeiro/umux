@@ -182,3 +182,58 @@ pub fn run_with_host(host: Host, app: impl FnOnce() -> AnyElement<'static>) -> i
         .build()?;
     LocalSet::new().block_on(&runtime, async { connection::dispatch(host, app).await })
 }
+
+enum Target {
+    Embedded,
+    Rex { rex: Rex, socket: PathBuf },
+}
+
+impl Target {
+    fn rex(&self) -> Option<&Rex> {
+        match self {
+            Self::Rex { rex, .. } => Some(rex),
+            Self::Embedded => None,
+        }
+    }
+}
+
+struct Spec {
+    dynamic: bool,
+    title: String,
+    placement: Option<Placement>,
+    content: std::sync::Arc<PaneContent>,
+}
+
+struct RunningPane {
+    ticket: u64,
+    native_id: Option<String>,
+    borrowed: bool,
+    surface: Surface,
+    root: JoinHandle<()>,
+    connection: Option<JoinHandle<()>>,
+}
+
+impl Drop for RunningPane {
+    fn drop(&mut self) {
+        self.root.abort();
+        if let Some(connection) = &self.connection {
+            connection.abort();
+        }
+    }
+}
+
+struct Controller {
+    target: Target,
+    handle: WorkspaceHandle,
+    scene: watch::Sender<Scene>,
+    layout: Layout,
+    order: Vec<String>,
+    specs: BTreeMap<String, Spec>,
+    active: BTreeMap<String, RunningPane>,
+    suppressed: HashSet<String>,
+    inventory: Vec<NativePaneInfo>,
+    focus: Option<String>,
+    next_ticket: u64,
+    early_first: Option<ClientLink>,
+    opened_any: bool,
+}
