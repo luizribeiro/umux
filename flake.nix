@@ -22,6 +22,9 @@
       checks = forEachSystem (system: {
         pre-commit = git-hooks.lib.${system}.run {
           src = ./.;
+          settings.rust.check.cargoDeps = nixpkgs.legacyPackages.${system}.rustPlatform.importCargoLock {
+            lockFile = ./Cargo.lock;
+          };
           hooks = {
             nixfmt.enable = true;
             rustfmt = {
