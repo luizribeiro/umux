@@ -422,6 +422,34 @@ impl Controller {
         }
         Ok(())
     }
+
+    async fn open_dynamic(&mut self, pane: DeclaredPane) -> io::Result<()> {
+        if pane.id.is_empty() || self.specs.contains_key(&pane.id) {
+            return Err(io::Error::other("pane IDs must be distinct and nonempty"));
+        }
+        let content = std::sync::Arc::new(PaneContent::default());
+        content.set(pane.children.unwrap_or_default());
+        self.specs.insert(
+            pane.id.clone(),
+            Spec {
+                dynamic: true,
+                title: if pane.title.is_empty() {
+                    pane.id.clone()
+                } else {
+                    pane.title
+                },
+                placement: pane.placement,
+                content,
+            },
+        );
+        self.order.push(pane.id.clone());
+        if let Err(error) = self.open(&pane.id).await {
+            self.specs.remove(&pane.id);
+            self.order.retain(|id| id != &pane.id);
+            return Err(error);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -470,6 +498,43 @@ mod tests {
                     .await?;
                 assert_eq!(workspace.active.keys().collect::<Vec<_>>(), ["help"]);
                 assert_eq!(workspace.focus.as_deref(), Some("help"));
+                Ok(())
+            })
+            .await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn programmatic_panes_are_unique_and_survive_declaration_updates() -> io::Result<()> {
+        LocalSet::new()
+            .run_until(async {
+                let mut workspace = controller();
+                workspace
+                    .declare(Layout::Horizontal, vec![pane("editor")])
+                    .await?;
+                workspace.open_dynamic(pane("help")).await?;
+                assert!(workspace.open_dynamic(pane("help")).await.is_err());
+                assert!(
+                    workspace
+                        .declare(Layout::Horizontal, vec![pane("help")])
+                        .await
+                        .is_err()
+                );
+
+                let help = workspace.active["help"].ticket;
+                workspace
+                    .declare(Layout::Horizontal, vec![pane("editor")])
+                    .await?;
+                assert_eq!(workspace.active["help"].ticket, help);
+                workspace.close("help", false).await?;
+                assert!(!workspace.specs.contains_key("help"));
+                assert!(workspace.open("help").await.is_err());
+                assert!(
+                    workspace
+                        .declare(Layout::Horizontal, vec![pane(""), pane("editor")])
+                        .await
+                        .is_err()
+                );
+                assert!(workspace.active.contains_key("editor"));
                 Ok(())
             })
             .await
