@@ -1,3 +1,5 @@
+use iocraft::{Canvas, CanvasTextStyle, Color};
+
 use crate::{runtime::Layout, surface::Size};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +78,47 @@ fn placements(
     }
 }
 
+fn paint_pane(scene: &mut Canvas, pane: &Canvas, rect: Rect) {
+    let x = rect.x as isize;
+    let y = rect.y as isize;
+    let (width, height) = (usize::from(rect.width), usize::from(rect.height));
+    let mut view = scene.subview_mut(x, y, x, y, width, height);
+    for row in 0..pane.height().min(height) {
+        for column in 0..pane.width().min(width) {
+            let Some(cell) = pane.cell(column, row) else {
+                continue;
+            };
+            let (x, y) = (column as isize, row as isize);
+            if let Some(color) = cell.background_color {
+                view.set_background_color(x, y, 1, 1, color);
+            }
+            if let Some(link) = &cell.hyperlink {
+                view.set_hyperlink(x, y, 1, 1, Some(link.clone()));
+            }
+            if let (Some(text), Some(style)) = (cell.text(), cell.text_style()) {
+                view.set_text(x, y, text, *style);
+            }
+        }
+    }
+}
+
+fn paint_separators(canvas: &mut Canvas, rect: Rect, size: Size) {
+    let (width, height) = (usize::from(size.0), usize::from(size.1));
+    let (right, bottom) = (rect.x + rect.width, rect.y + rect.height);
+    let mut style = CanvasTextStyle::default();
+    style.color = Some(Color::DarkGrey);
+    let mut view = canvas.subview_mut(0, 0, 0, 0, width, height);
+    if right < size.0 {
+        for row in rect.y..bottom {
+            view.set_text(right as isize, row as isize, "│", style);
+        }
+    }
+    if bottom < size.1 {
+        let line = "─".repeat(usize::from(rect.width));
+        view.set_text(rect.x as isize, bottom as isize, &line, style);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,5 +169,39 @@ mod tests {
             );
         }
         assert!(placements(Layout::Vertical, (14, 0), 1, 0).is_empty());
+    }
+
+    #[test]
+    fn composition_preserves_style_and_clips_wide_glyph_at_gutter() {
+        let mut pane = Canvas::new(5, 1);
+        let mut pane_view = pane.subview_mut(0, 0, 0, 0, 5, 1);
+        let mut style = CanvasTextStyle::default();
+        style.underline = true;
+        pane_view.set_text(0, 0, "abc界", style);
+        pane_view.set_background_color(0, 0, 2, 1, Color::Blue);
+        pane_view.set_hyperlink(1, 0, 1, 1, Some("https://example.com".into()));
+
+        let mut scene = Canvas::new(8, 1);
+        let rect = Rect {
+            x: 1,
+            y: 0,
+            width: 4,
+            height: 1,
+        };
+        paint_pane(&mut scene, &pane, rect);
+        paint_separators(&mut scene, rect, (8, 1));
+
+        assert_eq!(
+            scene.cell(1, 0).unwrap().background_color,
+            Some(Color::Blue)
+        );
+        assert_eq!(
+            scene.cell(2, 0).unwrap().hyperlink.as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(scene.cell(3, 0).unwrap().text_style(), Some(&style));
+        assert!(scene.cell(4, 0).unwrap().is_empty());
+        assert_eq!(scene.cell(5, 0).unwrap().text(), Some("│"));
+        assert!(scene.cell(6, 0).unwrap().is_empty());
     }
 }
