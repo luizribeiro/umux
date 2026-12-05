@@ -91,7 +91,7 @@ def smoke(session, editor):
 
     shell = result("split", "-s", session, "-b", editor, "--label=foreign-shell",
                    "--focus=false", "--json")["block_ids"][0]
-    capture(preview, "Other Rex panes: 1")
+    assert "Other Rex panes" not in capture(preview, "shared through Rex!")
     assert blocks(session)[shell] == "foreign-shell"
 
     for source, target in ((editor, preview), (preview, editor)):

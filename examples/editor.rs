@@ -63,24 +63,11 @@ fn Preview(mut hooks: Hooks, props: &DraftProps) -> impl Into<AnyElement<'static
     use_shortcuts(&mut hooks, "editor");
     let size = hooks.use_terminal_size();
     let value = use_shared(&mut hooks, &props.draft);
-    let inventory = use_workspace(&hooks).snapshot();
-    let snapshot = use_shared(&mut hooks, &inventory);
-    let other = snapshot
-        .native_panes
-        .iter()
-        .filter(|native| {
-            !snapshot
-                .panes
-                .iter()
-                .any(|pane| pane.native_id.as_deref() == Some(&native.id))
-        })
-        .count();
     element! {
         View(flex_direction: FlexDirection::Column, padding: 1) {
             Text(content: format!("Preview · {}×{}", size.0, size.1), weight: Weight::Bold)
             Text(content: SHORTCUTS, color: Color::Cyan)
             Text(content: value)
-            Text(content: format!("Other Rex panes: {other}"), color: Color::Cyan)
         }
     }
 }
