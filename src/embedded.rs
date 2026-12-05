@@ -1,11 +1,14 @@
-use std::{io, sync::Arc};
+use std::{io, sync::Arc, time::Duration};
 
 use crossterm::event::{
     Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
 };
 use futures::{StreamExt, stream::SelectAll};
 use iocraft::{Canvas, CanvasTextStyle, Color};
-use tokio::sync::{mpsc, watch};
+use tokio::{
+    sync::{mpsc, watch},
+    time,
+};
 use tokio_stream::wrappers::WatchStream;
 
 use crate::{
@@ -246,6 +249,8 @@ pub(crate) async fn run(
 ) -> io::Result<()> {
     let _terminal = Terminal::enter()?;
     let mut input = EventStream::new();
+    let mut size_samples = time::interval(Duration::from_millis(250));
+    size_samples.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut size = dimensions();
     let mut scene = scenes.borrow_and_update().clone();
     let mut frames = watch_frames(&scene);
@@ -275,6 +280,17 @@ pub(crate) async fn run(
                 true
             }
             _ = frames.next(), if !frames.is_empty() => true,
+            _ = size_samples.tick() => {
+                let measured = dimensions();
+                if measured == size {
+                    false
+                } else {
+                    size = measured;
+                    areas = scene.areas(size);
+                    scene.resize(&areas);
+                    true
+                }
+            }
             event = input.next() => {
                 match event.transpose()? {
                     None => {
