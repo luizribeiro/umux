@@ -6,6 +6,7 @@ use std::io;
 use iocraft::prelude::*;
 use umux::{Host, Layout, Pane, Shared, Workspace, use_shared, use_workspace};
 
+const STARTER_DRAFT: &str = include_str!("editor/starter.md");
 const SHORTCUTS: &str = "Ctrl+O Switch pane   Ctrl+P Toggle Preview   Ctrl+Q Quit";
 
 #[derive(Props)]
@@ -73,9 +74,12 @@ fn Editor(mut hooks: Hooks, props: &DraftProps) -> impl Into<AnyElement<'static>
     use_shortcuts(&mut hooks, "preview");
     let value = use_shared(&mut hooks, &props.draft);
     let draft = props.draft.clone();
+    let mut input = hooks.use_ref_default::<TextInputHandle>();
+    let first_line_end = value.lines().next().map_or(0, str::len);
+    hooks.use_effect(move || input.write().set_cursor_offset(first_line_end), ());
     element! {
         PaneBody(label: "Editor") {
-            TextInput(multiline: true, value: value, has_focus: true, on_change: move |text| draft.set(text))
+            TextInput(handle: input, multiline: true, value: value, has_focus: true, on_change: move |text| draft.set(text))
         }
     }
 }
@@ -115,6 +119,6 @@ fn main() -> io::Result<()> {
         _ => Host::Auto,
     };
     umux::run_with_host(host, || {
-        element!(App(draft: Shared::new("# Hello, umux".to_owned()))).into_any()
+        element!(App(draft: Shared::new(STARTER_DRAFT.to_owned()))).into_any()
     })
 }

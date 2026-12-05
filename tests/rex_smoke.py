@@ -64,8 +64,8 @@ def resize(block, columns, rows):
 
 def smoke(session, editor):
     preview = labeled_pane(session, "umux preview")
-    capture(editor, "Editor")
-    capture(preview, "Preview")
+    capture(editor, "# Hello, umux")
+    capture(preview, "Plan the draft")
     rex("send", "-b", editor, " - shared through Rex")
     capture(preview, "Hello, umux - shared through Rex")
 
@@ -121,7 +121,7 @@ def smoke(session, editor):
     capture(editor, "End of draft.")
     assert "End of draft." not in capture(preview, "Paragraph 1.")
     press(preview, "end")
-    capture(preview, "End of draft.")
+    capture(preview, "Your next section")
     press(preview, "home")
     capture(preview, "Paragraph 1.")
     press(preview, "ctrl+q")

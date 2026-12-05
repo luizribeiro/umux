@@ -38,7 +38,7 @@ def smoke(binary):
             env={**os.environ, "REX_BLOCK": ""},
         ) as app:
             try:
-                await_frame(leader, "Editor ·", "Preview ·", "Hello, umux")
+                await_frame(leader, "Editor ·", "Preview ·", "Hello, umux", "Plan the draft")
                 os.write(leader, b" - embedded")
                 await_frame(leader, "Hello, umux - embedded", "Preview ·")
 
