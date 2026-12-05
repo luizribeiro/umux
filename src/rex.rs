@@ -328,17 +328,26 @@ impl Rex {
         };
         let mut lines = BufReader::new(stdout).lines();
         let mut poll = tokio::time::interval(Duration::from_secs(3));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut deadline = None;
         loop {
             let refresh = tokio::select! {
                 () = changed.closed() => return,
+                () = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)), if deadline.is_some() => {
+                    deadline = None;
+                    if changed.send(Message::HostChanged).is_err() {
+                        return;
+                    }
+                    false
+                }
                 _ = poll.tick() => true,
                 line = lines.next_line() => match line {
                     Ok(Some(line)) => Event::changes_workspace(&line, &self.session),
                     _ => return,
                 }
             };
-            if refresh && changed.send(Message::HostChanged).is_err() {
-                return;
+            if refresh {
+                deadline = Some(tokio::time::Instant::now() + Duration::from_millis(75));
             }
         }
     }
