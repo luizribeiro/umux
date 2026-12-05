@@ -450,6 +450,84 @@ impl Controller {
         }
         Ok(())
     }
+
+    async fn open(&mut self, id: &str) -> io::Result<()> {
+        if self.active.contains_key(id) {
+            return Ok(());
+        }
+        let spec = self
+            .specs
+            .get(id)
+            .ok_or_else(|| io::Error::other(format!("undeclared pane: {id}")))?;
+        let first = !self.opened_any;
+        let (native_id, borrowed) = match &self.target {
+            Target::Embedded => (None, false),
+            Target::Rex { rex, .. } if first => (Some(rex.initial_block().into()), true),
+            Target::Rex { rex, socket } => {
+                let (anchor, placement) = self.placement(spec)?;
+                let executable = std::env::current_exe()?;
+                let new = rex
+                    .split(
+                        &anchor,
+                        &placement,
+                        &spec.title,
+                        &executable,
+                        socket,
+                        self.next_ticket,
+                    )
+                    .await?;
+                (Some(new), false)
+            }
+        };
+
+        let ticket = if borrowed {
+            0
+        } else {
+            let ticket = self.next_ticket;
+            self.next_ticket += 1;
+            ticket
+        };
+
+        let (surface, backend) = Surface::new();
+        let messages = self.handle.messages.clone();
+        let pane_id = id.to_owned();
+        let handle = self.handle.clone();
+        let content = spec.content.clone();
+        let root = tokio::task::spawn_local(async move {
+            let mut view = element! {
+                ContextProvider(value: Context::owned(handle)) { PaneRoot(content: content) }
+            };
+            let result = view
+                .render_loop()
+                .fullscreen()
+                .ignore_ctrl_c()
+                .backend(backend)
+                .await;
+            let _ = messages.send(Message::RootExited(pane_id, ticket, result));
+        });
+        self.active.insert(
+            id.into(),
+            RunningPane {
+                ticket,
+                native_id,
+                borrowed,
+                surface,
+                root,
+                connection: None,
+            },
+        );
+        self.suppressed.remove(id);
+        if self.focus.is_none() {
+            self.focus = Some(id.into());
+        }
+        self.opened_any = true;
+        self.handle
+            .publish(WorkspaceEvent::Opened { id: id.into() });
+        if borrowed && let Some(link) = self.early_first.take() {
+            self.attach(link)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
