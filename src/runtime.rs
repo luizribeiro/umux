@@ -655,6 +655,104 @@ impl Controller {
         }
         self.observe().await
     }
+
+    async fn observe(&mut self) -> io::Result<()> {
+        let Some(rex) = self.target.rex() else {
+            return Ok(());
+        };
+        self.inventory = rex
+            .inventory()
+            .await?
+            .into_iter()
+            .map(|pane| NativePaneInfo {
+                id: pane.id,
+                title: pane.title,
+                focused: pane.focused,
+            })
+            .collect();
+        let closed: Vec<_> = self
+            .active
+            .iter()
+            .filter_map(|(id, pane)| {
+                let block = pane.native_id.as_deref()?;
+                (!self.inventory.iter().any(|native| native.id == block)).then(|| id.clone())
+            })
+            .collect();
+        for id in closed {
+            self.close(&id, true).await?;
+        }
+        self.focus = self
+            .order
+            .iter()
+            .find(|id| {
+                self.active
+                    .get(*id)
+                    .and_then(|pane| pane.native_id.as_deref())
+                    .is_some_and(|block| {
+                        self.inventory
+                            .iter()
+                            .any(|native| native.id == block && native.focused)
+                    })
+            })
+            .cloned();
+        Ok(())
+    }
+
+    fn publish(&self) {
+        let mut ids = self.order.clone();
+        ids.extend(
+            self.active
+                .keys()
+                .filter(|id| !self.order.contains(*id))
+                .cloned(),
+        );
+        let panes = ids
+            .iter()
+            .filter_map(|id| {
+                let pane = self.active.get(id)?;
+                Some(PaneInfo {
+                    id: id.clone(),
+                    title: self.specs.get(id)?.title.clone(),
+                    native_id: pane.native_id.clone(),
+                    focused: self.focus.as_ref() == Some(id),
+                })
+            })
+            .collect();
+        let snapshot = WorkspaceSnapshot {
+            panes,
+            native_panes: self.inventory.clone(),
+        };
+        let previous = self.handle.snapshot.get();
+        if snapshot != previous {
+            if self.target.rex().is_none() {
+                self.scene.send_replace(Scene {
+                    layout: self.layout,
+                    panes: ids
+                        .into_iter()
+                        .filter_map(|id| {
+                            let surface = self.active.get(&id)?.surface.clone();
+                            Some((id, surface))
+                        })
+                        .collect(),
+                    focus: self.focus.clone(),
+                });
+            }
+            self.handle.snapshot.set(snapshot);
+        } else if self.target.rex().is_none() && self.scene.borrow().layout != self.layout {
+            let mut scene = self.scene.borrow().clone();
+            scene.layout = self.layout;
+            self.scene.send_replace(scene);
+        }
+    }
+
+    async fn shutdown(&mut self) {
+        let ids: Vec<_> = self.active.keys().cloned().collect();
+        for id in ids {
+            if let Err(error) = self.close(&id, false).await {
+                self.error(error);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
