@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 
 use crate::rex::Rex;
-use crate::runtime::{Host, Message, run_controller};
+use crate::runtime::{Host, Message, QuitPolicy, run_controller};
 use crate::surface::{Size, Surface};
 use crate::terminal::{self, Terminal};
 
@@ -47,7 +47,12 @@ pub(crate) async fn dispatch(
             let rex = Rex::discover().await?;
             let listener = UnixListener::bind(&socket)?;
             let dir = SocketDirectory(directory);
-            let result = run_controller(app(), Some((rex, socket, listener))).await;
+            let result = run_controller(
+                app(),
+                Some((rex, socket, listener)),
+                QuitPolicy::HostShortcut,
+            )
+            .await;
             drop(dir);
             result
         }
@@ -57,7 +62,7 @@ pub(crate) async fn dispatch(
         {
             launch().await
         }
-        _ => run_controller(app(), None).await,
+        _ => run_controller(app(), None, QuitPolicy::HostShortcut).await,
     }
 }
 
@@ -230,9 +235,10 @@ pub(crate) async fn serve(
     link: ClientLink,
     surface: Surface,
     messages: mpsc::UnboundedSender<Message>,
+    quit: QuitPolicy,
 ) {
     let ticket = link.ticket;
-    if let Err(error) = serve_pane(link, surface, &messages).await {
+    if let Err(error) = serve_pane(link, surface, &messages, quit).await {
         eprintln!("umux pane connection: {error}");
     }
     let _ = messages.send(Message::Detach(ticket));
@@ -242,6 +248,7 @@ async fn serve_pane(
     mut link: ClientLink,
     mut surface: Surface,
     messages: &mpsc::UnboundedSender<Message>,
+    quit: QuitPolicy,
 ) -> io::Result<()> {
     surface.resize(link.dimensions);
     send_frame(&mut link.writer, &mut surface).await?;
@@ -250,7 +257,7 @@ async fn serve_pane(
             result = read::<Event>(&mut link.reader) => match result? {
                 None => return Ok(()),
                 Some(Event::Resize(columns, rows)) => surface.resize((columns.max(1), rows.max(1))),
-                Some(event) if terminal::quit_key(&event) => {
+                Some(event) if terminal::host_quit(quit, &event) => {
                     let _ = messages.send(Message::Quit);
                 }
                 Some(event) => {

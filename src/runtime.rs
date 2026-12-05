@@ -55,6 +55,14 @@ pub enum Host {
     Embedded,
 }
 
+/// How the runtime routes Ctrl+Q.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum QuitPolicy {
+    #[default]
+    HostShortcut,
+    Application,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PaneInfo {
     pub id: String,
@@ -244,6 +252,7 @@ struct Controller {
     handle: WorkspaceHandle,
     scene: watch::Sender<Scene>,
     layout: Layout,
+    quit: QuitPolicy,
     order: Vec<String>,
     specs: BTreeMap<String, Spec>,
     active: BTreeMap<String, RunningPane>,
@@ -258,6 +267,7 @@ struct Controller {
 pub(crate) async fn run_controller(
     app: AnyElement<'static>,
     native: Option<(Rex, PathBuf, tokio::net::UnixListener)>,
+    quit: QuitPolicy,
 ) -> io::Result<()> {
     let (messages, mut inbox) = mpsc::unbounded_channel();
     let (scene, scene_updates) = watch::channel(Scene::default());
@@ -272,7 +282,7 @@ pub(crate) async fn run_controller(
         let event_task = tokio::task::spawn_local(async move { watcher.watch(messages).await });
         (Target::Rex { rex, socket }, host_task, Some(event_task))
     } else {
-        let host_task = tokio::task::spawn_local(embedded::run(scene_updates, messages));
+        let host_task = tokio::task::spawn_local(embedded::run(scene_updates, messages, quit));
         (Target::Embedded, host_task, None)
     };
     let mut host_task = host_task;
@@ -281,7 +291,7 @@ pub(crate) async fn run_controller(
     };
     let (_, app_backend) = Surface::new();
     let mut app = Box::pin(root.render_loop().backend(app_backend));
-    let mut controller = Controller::new(target, handle, scene);
+    let mut controller = Controller::new(target, handle, scene, quit);
 
     let result = loop {
         let message = tokio::select! {
@@ -313,12 +323,18 @@ pub(crate) async fn run_controller(
 }
 
 impl Controller {
-    fn new(target: Target, handle: WorkspaceHandle, scene: watch::Sender<Scene>) -> Self {
+    fn new(
+        target: Target,
+        handle: WorkspaceHandle,
+        scene: watch::Sender<Scene>,
+        quit: QuitPolicy,
+    ) -> Self {
         Self {
             target,
             handle,
             scene,
             layout: Layout::default(),
+            quit,
             order: Vec::new(),
             specs: BTreeMap::new(),
             active: BTreeMap::new(),
@@ -657,7 +673,7 @@ impl Controller {
         let messages = self.handle.messages.clone();
         let surface = pane.surface.clone();
         pane.connection = Some(tokio::task::spawn_local(connection::serve(
-            link, surface, messages,
+            link, surface, messages, self.quit,
         )));
         Ok(())
     }
@@ -782,7 +798,12 @@ mod tests {
             snapshot: Shared::new(WorkspaceSnapshot::default()),
             events: broadcast::channel(16).0,
         };
-        Controller::new(Target::Embedded, handle, watch::channel(Scene::default()).0)
+        Controller::new(
+            Target::Embedded,
+            handle,
+            watch::channel(Scene::default()).0,
+            QuitPolicy::HostShortcut,
+        )
     }
 
     fn pane(id: &str) -> DeclaredPane {

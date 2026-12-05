@@ -13,6 +13,8 @@ use crossterm::{execute, queue};
 use iocraft::{Canvas, FullscreenMouseEvent, KeyEvent, TerminalEvent};
 use serde::{Serialize, de::DeserializeOwned};
 
+use crate::QuitPolicy;
+
 pub(crate) struct Terminal;
 
 impl Terminal {
@@ -45,11 +47,12 @@ impl Drop for Terminal {
     }
 }
 
-pub(crate) fn quit_key(event: &Event) -> bool {
-    matches!(event, Event::Key(key)
-        if key.kind == KeyEventKind::Press &&
-           key.code == KeyCode::Char('q') &&
-           key.modifiers == KeyModifiers::CONTROL)
+pub(crate) fn host_quit(policy: QuitPolicy, event: &Event) -> bool {
+    policy == QuitPolicy::HostShortcut
+        && matches!(event, Event::Key(key)
+            if key.kind == KeyEventKind::Press &&
+               key.code == KeyCode::Char('q') &&
+               key.modifiers == KeyModifiers::CONTROL)
 }
 
 fn convert<T: DeserializeOwned>(value: impl Serialize) -> io::Result<T> {
@@ -106,6 +109,17 @@ pub(crate) fn draw(canvas: &Canvas) -> io::Result<()> {
 mod tests {
     use super::*;
     use crossterm::event::{KeyEvent as CrosstermKey, MouseButton, MouseEvent, MouseEventKind};
+
+    #[test]
+    fn application_quit_policy_leaves_ctrl_q_for_input() -> io::Result<()> {
+        let event = Event::Key(CrosstermKey::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
+        assert!(host_quit(QuitPolicy::default(), &event));
+        assert!(!host_quit(QuitPolicy::Application, &event));
+        assert!(matches!(to_iocraft(event)?, Some(TerminalEvent::Key(key))
+            if key.code == iocraft::KeyCode::Char('q') &&
+                key.modifiers == iocraft::KeyModifiers::CONTROL));
+        Ok(())
+    }
 
     #[test]
     fn input_preserves_modifiers_paste_and_coordinates() -> io::Result<()> {

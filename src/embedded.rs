@@ -12,9 +12,9 @@ use tokio::{
 use tokio_stream::wrappers::WatchStream;
 
 use crate::{
-    runtime::{Layout, Message},
+    runtime::{Layout, Message, QuitPolicy},
     surface::{Size, Surface},
-    terminal::{Terminal, dimensions, draw, quit_key, to_iocraft},
+    terminal::{Terminal, dimensions, draw, host_quit, to_iocraft},
 };
 
 #[derive(Clone, Default)]
@@ -246,6 +246,7 @@ fn watch_frames(scene: &Scene) -> Frames {
 pub(crate) async fn run(
     mut scenes: watch::Receiver<Scene>,
     messages: mpsc::UnboundedSender<Message>,
+    quit: QuitPolicy,
 ) -> io::Result<()> {
     let _terminal = Terminal::enter()?;
     let mut input = EventStream::new();
@@ -303,7 +304,7 @@ pub(crate) async fn run(
                         scene.resize(&areas);
                         true
                     }
-                    Some(event) if quit_key(&event) => {
+                    Some(event) if host_quit(quit, &event) => {
                         let _ = messages.send(Message::Quit);
                         return Ok(());
                     }
