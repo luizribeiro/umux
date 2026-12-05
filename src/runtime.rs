@@ -592,6 +592,69 @@ impl Controller {
         });
         Ok(())
     }
+
+    async fn focus(&mut self, id: &str) -> io::Result<()> {
+        let pane = self
+            .active
+            .get(id)
+            .ok_or_else(|| io::Error::other(format!("pane is closed: {id}")))?;
+        if let (Some(rex), Some(block)) = (self.target.rex(), pane.native_id.as_deref()) {
+            rex.focus(block).await?;
+        }
+        self.focus = Some(id.to_owned());
+        Ok(())
+    }
+
+    async fn focus_native(&mut self, id: &str) -> io::Result<()> {
+        let rex = self
+            .target
+            .rex()
+            .ok_or_else(|| io::Error::other("no native host"))?;
+        if !self.inventory.iter().any(|pane| pane.id == id) {
+            return Err(io::Error::other(
+                "native pane is outside the workspace inventory",
+            ));
+        }
+        rex.focus(id).await
+    }
+
+    fn attach(&mut self, link: ClientLink) -> io::Result<()> {
+        if link.ticket == 0 && !self.opened_any && self.early_first.is_none() {
+            self.early_first = Some(link);
+            return Ok(());
+        }
+        let pane = self
+            .active
+            .values_mut()
+            .find(|pane| {
+                pane.ticket == link.ticket && pane.native_id.as_deref() == Some(&link.block)
+            })
+            .ok_or_else(|| io::Error::other("unexpected Rex pane client"))?;
+        if pane
+            .connection
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+        {
+            return Err(io::Error::other("pane client is already attached"));
+        }
+        let messages = self.handle.messages.clone();
+        let surface = pane.surface.clone();
+        pane.connection = Some(tokio::task::spawn_local(connection::serve(
+            link, surface, messages,
+        )));
+        Ok(())
+    }
+
+    async fn detach(&mut self, ticket: u64) -> io::Result<()> {
+        if let Some(id) = self
+            .active
+            .iter()
+            .find_map(|(id, pane)| (pane.ticket == ticket && pane.borrowed).then(|| id.clone()))
+        {
+            self.close(&id, true).await?;
+        }
+        self.observe().await
+    }
 }
 
 #[cfg(test)]
