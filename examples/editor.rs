@@ -1,0 +1,99 @@
+use std::io;
+
+use iocraft::prelude::*;
+use umux::{Host, Layout, Pane, Shared, Workspace, use_shared, use_workspace};
+
+#[derive(Props)]
+struct DraftProps {
+    #[iocraft(required)]
+    draft: Shared<String>,
+}
+
+fn use_shortcuts(hooks: &mut Hooks) {
+    let workspace = use_workspace(hooks);
+    let panes = workspace.snapshot();
+    hooks.use_terminal_events(move |event| {
+        let TerminalEvent::Key(key) = event else {
+            return;
+        };
+        if key.kind != KeyEventKind::Press {
+            return;
+        }
+        let id = match key.code {
+            KeyCode::F(2) => "preview",
+            KeyCode::F(3) => "editor",
+            _ => return,
+        };
+        if panes.get().panes.iter().any(|pane| pane.id == id) {
+            let _ = workspace.close(id);
+        } else {
+            let _ = workspace.open(id);
+        }
+    });
+}
+
+#[component]
+fn Editor(mut hooks: Hooks, props: &DraftProps) -> impl Into<AnyElement<'static>> {
+    use_shortcuts(&mut hooks);
+    let size = hooks.use_terminal_size();
+    let value = use_shared(&mut hooks, &props.draft);
+    let draft = props.draft.clone();
+    element! {
+        View(flex_direction: FlexDirection::Column, padding: 1) {
+            Text(content: format!("Editor · {}×{}", size.0, size.1), weight: Weight::Bold)
+            Text(content: "F2 Preview   F3 Editor   Ctrl+Q Quit", color: Color::Cyan)
+            TextInput(value: value, has_focus: true, on_change: move |text| draft.set(text))
+        }
+    }
+}
+
+#[component]
+fn Preview(mut hooks: Hooks, props: &DraftProps) -> impl Into<AnyElement<'static>> {
+    use_shortcuts(&mut hooks);
+    let size = hooks.use_terminal_size();
+    let value = use_shared(&mut hooks, &props.draft);
+    let inventory = use_workspace(&hooks).snapshot();
+    let snapshot = use_shared(&mut hooks, &inventory);
+    let other = snapshot
+        .native_panes
+        .iter()
+        .filter(|native| {
+            !snapshot
+                .panes
+                .iter()
+                .any(|pane| pane.native_id.as_deref() == Some(&native.id))
+        })
+        .count();
+    element! {
+        View(flex_direction: FlexDirection::Column, padding: 1) {
+            Text(content: format!("Preview · {}×{}", size.0, size.1), weight: Weight::Bold)
+            Text(content: value)
+            Text(content: format!("Other Rex panes: {other}"), color: Color::Cyan)
+        }
+    }
+}
+
+#[component]
+fn App(props: &DraftProps) -> impl Into<AnyElement<'static>> {
+    element! {
+        Workspace(layout: Layout::Sidebar) {
+            Pane(id: "editor", title: "umux editor") {
+                Editor(draft: props.draft.clone())
+            }
+            Pane(id: "preview", title: "umux preview") {
+                Preview(draft: props.draft.clone())
+            }
+        }
+    }
+}
+
+fn main() -> io::Result<()> {
+    let host = match std::env::args().nth(1).as_deref() {
+        Some("--embedded") => Host::Embedded,
+        Some("--rex") => Host::Rex,
+        _ => Host::Auto,
+    };
+    umux::run_with_host(host, || {
+        element!(App(draft: Shared::new("Hello, umux".to_owned()))).into_any()
+    })
+}
