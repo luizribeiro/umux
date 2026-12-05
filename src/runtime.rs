@@ -294,3 +294,87 @@ pub(crate) async fn run_controller(
     }
     result
 }
+
+impl Controller {
+    fn new(target: Target, handle: WorkspaceHandle, scene: watch::Sender<Scene>) -> Self {
+        Self {
+            target,
+            handle,
+            scene,
+            layout: Layout::default(),
+            order: Vec::new(),
+            specs: BTreeMap::new(),
+            active: BTreeMap::new(),
+            suppressed: HashSet::new(),
+            inventory: Vec::new(),
+            focus: None,
+            next_ticket: 1,
+            early_first: None,
+            opened_any: false,
+        }
+    }
+
+    async fn process(&mut self, message: Message) {
+        let result = match message {
+            Message::Declare(layout, panes) => self.declare(layout, panes).await,
+            Message::Open(id) => self.open(&id).await,
+            Message::OpenPane(pane) => self.open_dynamic(pane).await,
+            Message::Close(id) => self.close(&id, false).await,
+            Message::Focus(id) => self.focus(&id).await,
+            Message::FocusNative(id) => self.focus_native(&id).await,
+            Message::Attach(link) => self.attach(link),
+            Message::Detach(ticket) => self.detach(ticket).await,
+            Message::HostChanged => self.observe().await,
+            Message::RootExited(id, ticket, result) => {
+                if self
+                    .active
+                    .get(&id)
+                    .is_some_and(|pane| pane.ticket == ticket)
+                {
+                    if let Err(error) = result {
+                        self.error(error);
+                    }
+                    self.close(&id, false).await
+                } else {
+                    Ok(())
+                }
+            }
+            Message::Quit => unreachable!(),
+        };
+        if let Err(error) = result {
+            self.error(error);
+        }
+        self.publish();
+    }
+
+    fn error(&self, error: io::Error) {
+        self.handle.publish(WorkspaceEvent::Error {
+            message: error.to_string(),
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn controller() -> Controller {
+        let handle = WorkspaceHandle {
+            messages: mpsc::unbounded_channel().0,
+            snapshot: Shared::new(WorkspaceSnapshot::default()),
+            events: broadcast::channel(16).0,
+        };
+        Controller::new(Target::Embedded, handle, watch::channel(Scene::default()).0)
+    }
+
+    fn pane(id: &str) -> DeclaredPane {
+        DeclaredPane {
+            id: id.into(),
+            title: id.into(),
+            placement: None,
+            children: Some(vec![element!(Text(content: id.to_string())).into_any()]),
+        }
+    }
+
+
+}
