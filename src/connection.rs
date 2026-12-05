@@ -224,3 +224,90 @@ pub(crate) async fn listen(
         }
     }
 }
+
+pub(crate) async fn serve(
+    link: ClientLink,
+    surface: Surface,
+    messages: mpsc::UnboundedSender<Message>,
+) {
+    let ticket = link.ticket;
+    if let Err(error) = serve_pane(link, surface, &messages).await {
+        eprintln!("umux pane connection: {error}");
+    }
+    let _ = messages.send(Message::Detach(ticket));
+}
+
+async fn serve_pane(
+    mut link: ClientLink,
+    mut surface: Surface,
+    messages: &mpsc::UnboundedSender<Message>,
+) -> io::Result<()> {
+    surface.resize(link.dimensions);
+    send_frame(&mut link.writer, &mut surface).await?;
+    loop {
+        tokio::select! {
+            result = read::<Event>(&mut link.reader) => match result? {
+                None => return Ok(()),
+                Some(Event::Resize(columns, rows)) => surface.resize((columns.max(1), rows.max(1))),
+                Some(event) if terminal::quit_key(&event) => {
+                    let _ = messages.send(Message::Quit);
+                }
+                Some(event) => {
+                    if let Some(event) = terminal::to_iocraft(event)? {
+                        let _ = surface.input.send(event);
+                    }
+                }
+            },
+            result = surface.frame.changed() => {
+                if result.is_err() {
+                    return Ok(());
+                }
+                send_frame(&mut link.writer, &mut surface).await?;
+            }
+        }
+    }
+}
+
+async fn send_frame(writer: &mut OwnedWriteHalf, surface: &mut Surface) -> io::Result<()> {
+    let canvas = surface.frame.borrow_and_update().clone();
+    let frame = canvas
+        .as_deref()
+        .map(terminal::encode)
+        .transpose()?
+        .unwrap_or_default();
+    write(writer, frame).await
+}
+
+async fn client(stream: UnixStream, ticket: u64) -> io::Result<()> {
+    let block = std::env::var("REX_BLOCK").map_err(|_| io::Error::other("missing REX_BLOCK"))?;
+    let (reader, mut writer) = stream.into_split();
+    let mut reader = BufReader::new(reader).lines();
+    write(
+        &mut writer,
+        Hello {
+            ticket,
+            block,
+            dimensions: terminal::dimensions(),
+        },
+    )
+    .await?;
+    let _terminal = Terminal::enter()?;
+    let mut input = EventStream::new();
+    let mut resized = signal(SignalKind::window_change())?;
+    loop {
+        tokio::select! {
+            frame = read::<String>(&mut reader) => match frame? {
+                Some(frame) => terminal::paint(&frame)?,
+                None => return Ok(()),
+            },
+            _ = resized.recv() => {
+                let (columns, rows) = terminal::dimensions();
+                write(&mut writer, Event::Resize(columns, rows)).await?;
+            }
+            event = input.next() => match event {
+                Some(event) => write(&mut writer, event?).await?,
+                None => return Ok(()),
+            }
+        }
+    }
+}
