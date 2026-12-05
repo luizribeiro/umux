@@ -36,15 +36,18 @@ def smoke(binary):
             [str(binary), "--embedded"], stdin=terminal, stdout=terminal, stderr=terminal
         ) as app:
             try:
-                await_frame(leader, "Editor", "Preview", "Hello, umux")
+                await_frame(leader, "Editor ·", "Preview ·", "Hello, umux")
                 os.write(leader, b" - embedded")
-                await_frame(leader, "Hello, umux - embedded", "Preview")
+                await_frame(leader, "Hello, umux - embedded", "Preview ·")
+
+                os.write(leader, b"\x10")
+                await_frame(leader, "Editor · 96×20")
+                os.write(leader, b"\x10")
+                await_frame(leader, "Editor ·", "Preview ·")
 
                 resize(terminal, 23, 9)
                 frame = await_frame(leader, "Editor · 23×9")
-                assert b"Preview" not in frame[frame.rfind(b"\x1b[2J") + 4 :].replace(
-                    b"F2 Preview", b""
-                )
+                assert "Preview ·".encode() not in frame[frame.rfind(b"\x1b[2J") + 4 :]
 
                 os.write(leader, b"\x1b[17~")
                 await_frame(leader, "Preview · 23×9", "Hello, umux")

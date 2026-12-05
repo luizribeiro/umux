@@ -3,6 +3,8 @@ use std::io;
 use iocraft::prelude::*;
 use umux::{Host, Layout, Pane, Shared, Workspace, use_shared, use_workspace};
 
+const SHORTCUTS: &str = "Ctrl+P Preview   Ctrl+O Editor   Ctrl+Q Quit";
+
 #[derive(Props)]
 struct DraftProps {
     #[iocraft(required)]
@@ -16,12 +18,12 @@ fn use_shortcuts(hooks: &mut Hooks) {
         let TerminalEvent::Key(key) = event else {
             return;
         };
-        if key.kind != KeyEventKind::Press {
+        if key.kind != KeyEventKind::Press || key.modifiers != KeyModifiers::CONTROL {
             return;
         }
         let id = match key.code {
-            KeyCode::F(2) => "preview",
-            KeyCode::F(3) => "editor",
+            KeyCode::Char('p') => "preview",
+            KeyCode::Char('o') => "editor",
             _ => return,
         };
         if panes.get().panes.iter().any(|pane| pane.id == id) {
@@ -41,7 +43,7 @@ fn Editor(mut hooks: Hooks, props: &DraftProps) -> impl Into<AnyElement<'static>
     element! {
         View(flex_direction: FlexDirection::Column, padding: 1) {
             Text(content: format!("Editor · {}×{}", size.0, size.1), weight: Weight::Bold)
-            Text(content: "F2 Preview   F3 Editor   Ctrl+Q Quit", color: Color::Cyan)
+            Text(content: SHORTCUTS, color: Color::Cyan)
             TextInput(value: value, has_focus: true, on_change: move |text| draft.set(text))
         }
     }
@@ -67,6 +69,7 @@ fn Preview(mut hooks: Hooks, props: &DraftProps) -> impl Into<AnyElement<'static
     element! {
         View(flex_direction: FlexDirection::Column, padding: 1) {
             Text(content: format!("Preview · {}×{}", size.0, size.1), weight: Weight::Bold)
+            Text(content: SHORTCUTS, color: Color::Cyan)
             Text(content: value)
             Text(content: format!("Other Rex panes: {other}"), color: Color::Cyan)
         }

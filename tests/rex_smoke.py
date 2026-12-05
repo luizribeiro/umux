@@ -75,9 +75,9 @@ def smoke(session, editor):
     capture(preview, "Preview · 49×19")
     rex("block", "focus", "-s", session, editor)
 
-    press(editor, "f2")
+    press(editor, "ctrl+p")
     await_value("programmatic close", lambda: preview not in blocks(session))
-    press(editor, "f2")
+    press(editor, "ctrl+p")
     preview = labeled_pane(session, "umux preview")
 
     rex("block", "close", "-s", session, preview)
@@ -85,7 +85,7 @@ def smoke(session, editor):
     rex("send", "-b", editor, "!")
     capture(editor, "shared through Rex!")
     assert "umux preview" not in blocks(session).values()
-    press(editor, "f2")
+    press(editor, "ctrl+p")
     preview = labeled_pane(session, "umux preview")
     capture(preview, "shared through Rex!")
 
@@ -96,7 +96,7 @@ def smoke(session, editor):
 
     rex("block", "close", "-s", session, editor)
     await_value("close first pane", lambda: editor not in blocks(session))
-    press(preview, "f3")
+    press(preview, "ctrl+o")
     editor = labeled_pane(session, "umux editor")
     capture(editor, "shared through Rex!")
     press(preview, "ctrl+q")
